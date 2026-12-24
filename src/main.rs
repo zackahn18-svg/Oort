@@ -2,6 +2,7 @@
 
 mod bus;
 mod config;
+mod fastops;
 mod lang;
 
 use bus::{Bus5Message, BusFabric};
