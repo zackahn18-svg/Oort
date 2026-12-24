@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod fastops;
 mod lang;
+mod transport;
 mod ui;
 mod vault;
 

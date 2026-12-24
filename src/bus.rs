@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::db::{ContactRecord, DeliveryStatus, MessageRecord, OutboxRecord};
+use crate::transport::{OpaquePacket, SamSessionMaterial};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -44,20 +45,49 @@ pub enum Bus2Message {
 
 /// Bus 3 — Transport & Routing (`transport.rs`).
 /// Network compartment restricted to opaque frames and control signals.
-/// Never receives raw key material or plaintext user content.
+/// Never receives raw chat identity keys or plaintext user content.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Bus3Message {
     StatusRequest,
+    StartSession(SamSessionMaterial),
     FreezeTransport,
+    QueueOutbound(OpaquePacket),
     Shutdown,
+}
+
+/// Typed transport events emitted exclusively from Bus 3 into Bus 4 (`sync.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransportEvent {
+    SessionReady {
+        local_destination: String,
+    },
+    OutboundWaiting {
+        msg_id: [u8; 32],
+        destination: String,
+    },
+    PeerAcked {
+        msg_id: [u8; 32],
+        destination: String,
+    },
+    DeliveryDeferred {
+        msg_id: [u8; 32],
+        destination: String,
+        reason: String,
+    },
+    InboundCiphertext {
+        peer_destination: Option<String>,
+        msg_id: [u8; 32],
+        ciphertext: Vec<u8>,
+    },
 }
 
 /// Bus 4 — Group Gossip & Peer Sync (`sync.rs`).
 /// Serverless peer fanout and compact BLAKE3 digest synchronization.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Bus4Message {
     StatusRequest,
     RequestDigestSync,
+    Transport(TransportEvent),
 }
 
 /// Bus 5 — Presentation & Motion (`ui.rs` and `intro.rs`).
