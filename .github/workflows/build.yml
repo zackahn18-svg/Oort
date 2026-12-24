@@ -1,0 +1,193 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS (DMG)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Oort.app and Oort.dmg
+        run: |
+          mkdir -p dist/dmgroot/Oort.app/Contents/MacOS
+          cp target/release/oort dist/dmgroot/Oort.app/Contents/MacOS/oort
+          chmod +x dist/dmgroot/Oort.app/Contents/MacOS/oort
+          cat <<'EOF' > dist/dmgroot/Oort.app/Contents/Info.plist
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>Oort</string>
+            <key>CFBundleDisplayName</key>
+            <string>Oort</string>
+            <key>CFBundleIdentifier</key>
+            <string>org.oort.messenger</string>
+            <key>CFBundleVersion</key>
+            <string>0.1.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.1.0</string>
+            <key>CFBundleExecutable</key>
+            <string>oort</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          ln -s /Applications dist/dmgroot/Applications
+          hdiutil create -volname "Oort" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort.dmg
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/Oort.dmg
+
+  fedora:
+    name: Fedora (RPM)
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Fedora build dependencies
+        run: |
+          dnf install -y \
+            ca-certificates \
+            fontconfig-devel \
+            gcc \
+            libX11-devel \
+            libXcursor-devel \
+            libXi-devel \
+            libXrandr-devel \
+            libxkbcommon-devel \
+            pkg-config \
+            rpm-build \
+            wayland-devel
+
+      - name: Install stable Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build release binary and RPM package
+        run: |
+          cargo install cargo-generate-rpm --locked
+          cargo build --release
+          cargo generate-rpm
+
+      - name: Upload Fedora artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fedora
+          path: target/generate-rpm/*.rpm
+
+  debian:
+    name: Debian (DEB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Debian build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Debian package
+        run: |
+          cargo install cargo-deb --locked
+          cargo deb
+
+      - name: Upload Debian artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian
+          path: target/debian/*.deb
+
+  windows:
+    name: Windows (EXE)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release executable
+        run: cargo build --release
+
+      - name: Stage Windows executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\oort.exe dist\oort.exe
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/oort.exe
+
+  checksums:
+    name: BLAKE3 Checksums
+    runs-on: ubuntu-latest
+    needs:
+      - macos
+      - fedora
+      - debian
+      - windows
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Generate and verify BLAKE3 checksums
+        run: |
+          cargo install b3sum --locked
+          cd dist
+          LC_ALL=C b3sum -- * > ../checksums.b3
+          mv ../checksums.b3 checksums.b3
+          b3sum --check checksums.b3
+          cat checksums.b3
+
+      - name: Upload BLAKE3 checksums
+        uses: actions/upload-artifact@v4
+        with:
+          name: checksums
+          path: dist/checksums.b3

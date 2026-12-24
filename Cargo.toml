@@ -1,0 +1,42 @@
+[package]
+name = "oort"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Private peer-to-peer messenger. Privacy is natural."
+repository = "https://github.com/zackahn18-svg/Oort"
+
+[dependencies]
+directories = "6"
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+toml = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[package.metadata.generate-rpm]
+assets = [
+    { source = "target/release/oort", dest = "/usr/bin/oort", mode = "0755" },
+    { source = "LICENSE", dest = "/usr/share/licenses/oort/LICENSE", mode = "0644" },
+]
+
+[package.metadata.deb]
+maintainer = "Oort Contributors"
+copyright = "2026, Oort Contributors"
+license-file = ["LICENSE", "0"]
+section = "net"
+priority = "optional"
+assets = [
+    ["target/release/oort", "usr/bin/oort", "755"],
+]

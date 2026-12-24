@@ -1,0 +1,30 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local databases and vault material
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Private keys, certificates, and environment secrets
+*.key
+*.pem
+.env
+.env.*
+
+# Runtime and local state folders
+/runtime/
+/data/
+/state/
+/vault/
+/logs/
+/cache/
+/i2pd/
+/dist/
+
+# OS metadata
+.DS_Store
+Thumbs.db
