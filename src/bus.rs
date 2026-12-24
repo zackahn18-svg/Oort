@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::db::{ContactRecord, DeliveryStatus, MessageRecord, OutboxRecord};
+use crate::sync::{OutboundEnvelope, PeerEndpoint, SignedMemberAddition};
 use crate::transport::{OpaquePacket, SamSessionMaterial};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -36,6 +37,7 @@ pub enum Bus2Message {
     EnqueueOutbox(OutboxRecord),
     UpdateDeliveryStatus {
         msg_id: [u8; 32],
+        destination: String,
         status: DeliveryStatus,
         increment_attempts: bool,
         updated_at: i64,
@@ -83,19 +85,33 @@ pub enum TransportEvent {
 
 /// Bus 4 — Group Gossip & Peer Sync (`sync.rs`).
 /// Serverless peer fanout and compact BLAKE3 digest synchronization.
+/// Carries only pre-encrypted envelopes, signed membership certificates, and overlay endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Bus4Message {
     StatusRequest,
+    RegisterConversationPeers {
+        conversation_id: String,
+        peers: Vec<PeerEndpoint>,
+    },
+    ApplySignedMemberAdd(SignedMemberAddition),
+    FanoutOutbound(OutboundEnvelope),
     RequestDigestSync,
     Transport(TransportEvent),
 }
 
 /// Bus 5 — Presentation & Motion (`ui.rs` and `intro.rs`).
 /// Isolated user interface compartment.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Bus5Message {
     Ready,
-    ShowTamperPrompt { reason: String },
+    ShowTamperPrompt {
+        reason: String,
+    },
+    NewEncryptedMessageAvailable {
+        conversation_id: String,
+        msg_id: [u8; 32],
+        timestamp: i64,
+    },
 }
 
 /// Outbound typed channel handles for Bus 0 through Bus 5.

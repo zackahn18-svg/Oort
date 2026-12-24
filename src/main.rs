@@ -5,6 +5,7 @@ mod config;
 mod db;
 mod fastops;
 mod lang;
+mod sync;
 mod transport;
 mod ui;
 mod vault;
@@ -44,6 +45,9 @@ impl eframe::App for OortApp {
                 Bus5Message::Ready => {}
                 Bus5Message::ShowTamperPrompt { reason } => {
                     self.chat_ui.set_tamper_banner(reason);
+                }
+                Bus5Message::NewEncryptedMessageAvailable { .. } => {
+                    ui.ctx().request_repaint();
                 }
             }
         }

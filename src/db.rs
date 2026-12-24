@@ -176,7 +176,7 @@ impl LocalStore {
                 ON messages (conversation_id, timestamp, msg_id);
 
             CREATE TABLE IF NOT EXISTS outbox (
-                msg_id BLOB PRIMARY KEY NOT NULL,
+                msg_id BLOB NOT NULL,
                 conversation_id TEXT NOT NULL,
                 destination TEXT NOT NULL,
                 nonce BLOB NOT NULL,
@@ -184,7 +184,8 @@ impl LocalStore {
                 delivery_status INTEGER NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 queued_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (msg_id, destination)
             );
 
             CREATE INDEX IF NOT EXISTS idx_outbox_status_queued
@@ -404,7 +405,7 @@ impl LocalStore {
                    delivery_status, attempts, queued_at, updated_at
             FROM outbox
             WHERE delivery_status != ?1
-            ORDER BY queued_at ASC, msg_id ASC
+            ORDER BY queued_at ASC, msg_id ASC, destination ASC
             ",
         )?;
 
@@ -452,10 +453,13 @@ impl LocalStore {
         Ok(entries)
     }
 
-    /// Atomically updates an outbox entry's delivery status (and matching message status).
+    /// Atomically updates an outbox entry's per-peer delivery status for `(msg_id, destination)`
+    /// and promotes the parent `messages` row to `Delivered` only once every peer row for `msg_id`
+    /// has reached `Delivered`.
     pub fn update_outbox_status(
         &mut self,
         msg_id: &[u8; MSG_ID_LEN],
+        destination: &str,
         status: DeliveryStatus,
         increment_attempts: bool,
         updated_at: i64,
@@ -467,18 +471,47 @@ impl LocalStore {
             SET delivery_status = ?1,
                 attempts = attempts + ?2,
                 updated_at = ?3
-            WHERE msg_id = ?4
+            WHERE msg_id = ?4 AND destination = ?5
             ",
             params![
                 status.as_i64(),
                 i64::from(increment_attempts),
                 updated_at,
                 msg_id.as_slice(),
+                destination,
             ],
         )?;
+
+        let (total_rows, undelivered_rows, started_rows): (i64, i64, i64) = tx.query_row(
+            "
+            SELECT
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN delivery_status != ?1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN delivery_status != ?2 THEN 1 ELSE 0 END), 0)
+            FROM outbox
+            WHERE msg_id = ?3
+            ",
+            params![
+                DeliveryStatus::Delivered.as_i64(),
+                DeliveryStatus::Saved.as_i64(),
+                msg_id.as_slice(),
+            ],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+        let aggregate_status = if total_rows == 0 {
+            status
+        } else if undelivered_rows == 0 {
+            DeliveryStatus::Delivered
+        } else if started_rows > 0 {
+            DeliveryStatus::Waiting
+        } else {
+            DeliveryStatus::Saved
+        };
+
         tx.execute(
             "UPDATE messages SET delivery_status = ?1 WHERE msg_id = ?2",
-            params![status.as_i64(), msg_id.as_slice()],
+            params![aggregate_status.as_i64(), msg_id.as_slice()],
         )?;
         tx.commit()?;
         Ok(changed > 0)
@@ -500,12 +533,18 @@ impl LocalStore {
             Bus2Message::EnqueueOutbox(entry) => self.enqueue_outbox(&entry),
             Bus2Message::UpdateDeliveryStatus {
                 msg_id,
+                destination,
                 status,
                 increment_attempts,
                 updated_at,
             } => {
-                let _ =
-                    self.update_outbox_status(&msg_id, status, increment_attempts, updated_at)?;
+                let _ = self.update_outbox_status(
+                    &msg_id,
+                    &destination,
+                    status,
+                    increment_attempts,
+                    updated_at,
+                )?;
                 Ok(())
             }
             Bus2Message::FlushAndClose => self.flush_wal(),
@@ -642,10 +681,10 @@ mod tests {
             timestamp: 500,
             status: DeliveryStatus::Saved,
         };
-        let outbox = OutboxRecord {
+        let outbox_peer_a = OutboxRecord {
             msg_id: id,
             conversation_id: "conv-b".to_owned(),
-            destination: "peerdest.b32.i2p".to_owned(),
+            destination: "peera.b32.i2p".to_owned(),
             nonce: [7u8; 12],
             packet_blob: vec![0x10, 0x20, 0x30],
             status: DeliveryStatus::Saved,
@@ -653,21 +692,30 @@ mod tests {
             queued_at: 500,
             updated_at: 500,
         };
+        let outbox_peer_b = OutboxRecord {
+            destination: "peerb.b32.i2p".to_owned(),
+            ..outbox_peer_a.clone()
+        };
 
         store
             .handle_bus_message(Bus2Message::StoreMessage(msg))
             .expect("store message via bus");
         store
-            .handle_bus_message(Bus2Message::EnqueueOutbox(outbox))
-            .expect("enqueue outbox via bus");
+            .handle_bus_message(Bus2Message::EnqueueOutbox(outbox_peer_a))
+            .expect("enqueue outbox peer a via bus");
+        store
+            .handle_bus_message(Bus2Message::EnqueueOutbox(outbox_peer_b))
+            .expect("enqueue outbox peer b via bus");
 
         let pending = store.list_pending_outbox().expect("pending outbox");
-        assert_eq!(pending.len(), 1);
+        assert_eq!(pending.len(), 2);
         assert_eq!(pending[0].status, DeliveryStatus::Saved);
+        assert_eq!(pending[1].status, DeliveryStatus::Saved);
 
         store
             .handle_bus_message(Bus2Message::UpdateDeliveryStatus {
                 msg_id: id,
+                destination: "peera.b32.i2p".to_owned(),
                 status: DeliveryStatus::Waiting,
                 increment_attempts: true,
                 updated_at: 510,
@@ -677,14 +725,32 @@ mod tests {
         assert_eq!(pending[0].status, DeliveryStatus::Waiting);
         assert_eq!(pending[0].attempts, 1);
 
+        // First peer ACKs -> message stays Waiting until second peer also ACKs.
         store
             .handle_bus_message(Bus2Message::UpdateDeliveryStatus {
                 msg_id: id,
+                destination: "peera.b32.i2p".to_owned(),
+                status: DeliveryStatus::Delivered,
+                increment_attempts: false,
+                updated_at: 515,
+            })
+            .expect("mark peer a delivered");
+        assert_eq!(store.list_pending_outbox().expect("one pending").len(), 1);
+        let msgs = store
+            .list_messages("conv-b", 10)
+            .expect("list conv-b partial");
+        assert_eq!(msgs[0].status, DeliveryStatus::Waiting);
+
+        // Second peer ACKs -> all peers delivered, parent message becomes Delivered.
+        store
+            .handle_bus_message(Bus2Message::UpdateDeliveryStatus {
+                msg_id: id,
+                destination: "peerb.b32.i2p".to_owned(),
                 status: DeliveryStatus::Delivered,
                 increment_attempts: false,
                 updated_at: 520,
             })
-            .expect("mark delivered");
+            .expect("mark peer b delivered");
         assert!(
             store
                 .list_pending_outbox()
