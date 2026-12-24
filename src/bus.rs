@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::db::{ContactRecord, DeliveryStatus, MessageRecord, OutboxRecord};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -29,6 +30,15 @@ pub enum Bus1Message {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Bus2Message {
     StatusRequest,
+    UpsertContact(ContactRecord),
+    StoreMessage(MessageRecord),
+    EnqueueOutbox(OutboxRecord),
+    UpdateDeliveryStatus {
+        msg_id: [u8; 32],
+        status: DeliveryStatus,
+        increment_attempts: bool,
+        updated_at: i64,
+    },
     FlushAndClose,
 }
 

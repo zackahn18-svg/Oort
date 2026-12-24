@@ -2,6 +2,7 @@
 
 mod bus;
 mod config;
+mod db;
 mod fastops;
 mod lang;
 mod vault;
