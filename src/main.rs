@@ -5,31 +5,30 @@ mod config;
 mod db;
 mod fastops;
 mod lang;
+mod ui;
 mod vault;
 
 use bus::{Bus5Message, BusFabric};
 use config::Config;
 use eframe::egui;
 use lang::TextKey;
-
-const OCHRE_STONE: egui::Color32 = egui::Color32::from_rgb(0xD6, 0xCF, 0xC2);
-const CHARCOAL_SLATE: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x29, 0x26);
-const DUSTY_UMBER: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x68, 0x5F);
+use ui::{ChatUi, OCHRE_STONE};
 
 struct OortApp {
     config: Config,
     fabric: BusFabric,
+    chat_ui: ChatUi,
 }
 
 impl OortApp {
     fn new(cc: &eframe::CreationContext<'_>, config: Config, fabric: BusFabric) -> Self {
-        let mut visuals = egui::Visuals::light();
-        visuals.panel_fill = OCHRE_STONE;
-        visuals.window_fill = OCHRE_STONE;
-        visuals.override_text_color = Some(CHARCOAL_SLATE);
-        cc.egui_ctx.set_visuals(visuals);
+        ChatUi::apply_theme(&cc.egui_ctx);
 
-        Self { config, fabric }
+        Self {
+            config,
+            fabric,
+            chat_ui: ChatUi::default(),
+        }
     }
 }
 
@@ -39,29 +38,16 @@ impl eframe::App for OortApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        while let Ok(_message) = self.fabric.receivers.bus5.try_recv() {}
+        while let Ok(message) = self.fabric.receivers.bus5.try_recv() {
+            match message {
+                Bus5Message::Ready => {}
+                Bus5Message::ShowTamperPrompt { reason } => {
+                    self.chat_ui.set_tamper_banner(reason);
+                }
+            }
+        }
 
-        let language = self.config.language;
-
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(OCHRE_STONE))
-            .show(ui, |ui| {
-                let top_space = (ui.available_height() - 64.0).max(0.0) * 0.5;
-                ui.add_space(top_space);
-                ui.vertical_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new(language.text(TextKey::AppName))
-                            .size(30.0)
-                            .color(CHARCOAL_SLATE),
-                    );
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(language.text(TextKey::Tagline))
-                            .size(16.0)
-                            .color(DUSTY_UMBER),
-                    );
-                });
-            });
+        self.chat_ui.show(ui, &mut self.config);
     }
 }
 
@@ -75,8 +61,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("oort")
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([480.0, 320.0]),
+            .with_inner_size([1040.0, 680.0])
+            .with_min_inner_size([680.0, 440.0]),
         ..Default::default()
     };
 

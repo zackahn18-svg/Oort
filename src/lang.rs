@@ -62,6 +62,29 @@ pub enum TextKey {
     DeliverySaved,
     DeliveryWaiting,
     DeliveryDelivered,
+    NavChat,
+    NavPantheon,
+    NavSettings,
+    ContactsHeading,
+    VerifiedBadge,
+    MessagePlaceholder,
+    SendButton,
+    SettingsHeading,
+    LanguageLabel,
+    AnimationIntensityLabel,
+    AnimationFrozenHint,
+    FailClosedLabel,
+    FailClosedActive,
+    PantheonHeading,
+    PantheonSubtitle,
+    Pillar1Title,
+    Pillar1Body,
+    Pillar2Title,
+    Pillar2Body,
+    Pillar3Title,
+    Pillar3Body,
+    Pillar4Title,
+    Pillar4Body,
 }
 
 /// Returns the static localized string for `lang` and `key`.
@@ -88,6 +111,124 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::En, TextKey::DeliveryDelivered) => "Delivered",
         (Language::Es, TextKey::DeliveryDelivered) => "Entregado",
         (Language::Zh, TextKey::DeliveryDelivered) => "已送达",
+
+        (Language::En, TextKey::NavChat) => "Chats",
+        (Language::Es, TextKey::NavChat) => "Chats",
+        (Language::Zh, TextKey::NavChat) => "对话",
+
+        (Language::En, TextKey::NavPantheon) => "Pantheon",
+        (Language::Es, TextKey::NavPantheon) => "Panteón",
+        (Language::Zh, TextKey::NavPantheon) => "四柱殿",
+
+        (Language::En, TextKey::NavSettings) => "Settings",
+        (Language::Es, TextKey::NavSettings) => "Ajustes",
+        (Language::Zh, TextKey::NavSettings) => "设置",
+
+        (Language::En, TextKey::ContactsHeading) => "Peers",
+        (Language::Es, TextKey::ContactsHeading) => "Pares",
+        (Language::Zh, TextKey::ContactsHeading) => "联系人",
+
+        (Language::En, TextKey::VerifiedBadge) => "Verified",
+        (Language::Es, TextKey::VerifiedBadge) => "Verificado",
+        (Language::Zh, TextKey::VerifiedBadge) => "已验证",
+
+        (Language::En, TextKey::MessagePlaceholder) => "Write a private message...",
+        (Language::Es, TextKey::MessagePlaceholder) => "Escribe un mensaje privado...",
+        (Language::Zh, TextKey::MessagePlaceholder) => "输入私密消息...",
+
+        (Language::En, TextKey::SendButton) => "Send",
+        (Language::Es, TextKey::SendButton) => "Enviar",
+        (Language::Zh, TextKey::SendButton) => "发送",
+
+        (Language::En, TextKey::SettingsHeading) => "Settings",
+        (Language::Es, TextKey::SettingsHeading) => "Ajustes",
+        (Language::Zh, TextKey::SettingsHeading) => "设置",
+
+        (Language::En, TextKey::LanguageLabel) => "Language",
+        (Language::Es, TextKey::LanguageLabel) => "Idioma",
+        (Language::Zh, TextKey::LanguageLabel) => "语言",
+
+        (Language::En, TextKey::AnimationIntensityLabel) => "Animation Intensity",
+        (Language::Es, TextKey::AnimationIntensityLabel) => "Intensidad de animación",
+        (Language::Zh, TextKey::AnimationIntensityLabel) => "动画强度",
+
+        (Language::En, TextKey::AnimationFrozenHint) => {
+            "0% freezes all motion for zero idle GPU drain."
+        }
+        (Language::Es, TextKey::AnimationFrozenHint) => {
+            "0% congela todo movimiento sin consumo de GPU en reposo."
+        }
+        (Language::Zh, TextKey::AnimationFrozenHint) => "0% 冻结所有动效，空闲时零 GPU 消耗。",
+
+        (Language::En, TextKey::FailClosedLabel) => "Fail-Closed Kill Switch",
+        (Language::Es, TextKey::FailClosedLabel) => "Bloqueo estricto de red",
+        (Language::Zh, TextKey::FailClosedLabel) => "故障关闭开关",
+
+        (Language::En, TextKey::FailClosedActive) => "Enabled (no clearnet fallback)",
+        (Language::Es, TextKey::FailClosedActive) => "Activo (sin salida a red abierta)",
+        (Language::Zh, TextKey::FailClosedActive) => "已启用（禁止回退到明网）",
+
+        (Language::En, TextKey::PantheonHeading) => "The Four-Column Pantheon",
+        (Language::Es, TextKey::PantheonHeading) => "El Panteón de Cuatro Columnas",
+        (Language::Zh, TextKey::PantheonHeading) => "四柱架构原则",
+
+        (Language::En, TextKey::PantheonSubtitle) => {
+            "Every feature in Oort upholds all four pillars equally."
+        }
+        (Language::Es, TextKey::PantheonSubtitle) => {
+            "Cada función en Oort sostiene los cuatro pilares por igual."
+        }
+        (Language::Zh, TextKey::PantheonSubtitle) => "Oort 的每项功能都同等坚守以下四根支柱。",
+
+        (Language::En, TextKey::Pillar1Title) => "Nothing personal leaves your computer",
+        (Language::Es, TextKey::Pillar1Title) => "Nada personal sale de tu equipo",
+        (Language::Zh, TextKey::Pillar1Title) => "个人数据永不离开本机",
+
+        (Language::En, TextKey::Pillar1Body) => {
+            "Zero central servers, zero cloud databases, zero registration, and zero telemetry."
+        }
+        (Language::Es, TextKey::Pillar1Body) => {
+            "Cero servidores centrales, cero nube, cero registro y cero telemetría."
+        }
+        (Language::Zh, TextKey::Pillar1Body) => "无中心服务器、无云端数据库、无账号注册、无遥测。",
+
+        (Language::En, TextKey::Pillar2Title) => "Your hardware is your hardware",
+        (Language::Es, TextKey::Pillar2Title) => "Tu hardware es tu hardware",
+        (Language::Zh, TextKey::Pillar2Title) => "你的硬件只属于你",
+
+        (Language::En, TextKey::Pillar2Body) => {
+            "Never auto-wipes files, never installs hidden daemons, and stays fully configurable."
+        }
+        (Language::Es, TextKey::Pillar2Body) => {
+            "Nunca borra archivos sin permiso, sin servicios ocultos y totalmente configurable."
+        }
+        (Language::Zh, TextKey::Pillar2Body) => "绝不自动清除文件，无隐藏后台服务，完全可定制。",
+
+        (Language::En, TextKey::Pillar3Title) => "Independent, non-state tools",
+        (Language::Es, TextKey::Pillar3Title) => "Herramientas independientes",
+        (Language::Zh, TextKey::Pillar3Title) => "独立、非国家主导的工具",
+
+        (Language::En, TextKey::Pillar3Body) => {
+            "Built strictly on BLAKE3, Argon2id, ChaCha20-Poly1305, Ed25519, X25519, and I2P."
+        }
+        (Language::Es, TextKey::Pillar3Body) => {
+            "Construido sobre BLAKE3, Argon2id, ChaCha20-Poly1305, Ed25519, X25519 e I2P."
+        }
+        (Language::Zh, TextKey::Pillar3Body) => {
+            "严格采用 BLAKE3、Argon2id、ChaCha20-Poly1305、Ed25519、X25519 与 I2P。"
+        }
+
+        (Language::En, TextKey::Pillar4Title) => "Pure software, zero noise",
+        (Language::Es, TextKey::Pillar4Title) => "Software puro, cero ruido",
+        (Language::Zh, TextKey::Pillar4Title) => "纯粹软件，零噪音",
+
+        (Language::En, TextKey::Pillar4Body) => {
+            "Zero ads, zero paid tiers, zero corporate branding, and zero watermarks."
+        }
+        (Language::Es, TextKey::Pillar4Body) => {
+            "Cero anuncios, cero planes de pago, cero marcas corporativas y cero ruido."
+        }
+        (Language::Zh, TextKey::Pillar4Body) => "无广告、无付费等级、无商业植入、无多余水印。",
     }
 }
 
@@ -112,6 +253,29 @@ mod tests {
             TextKey::DeliverySaved,
             TextKey::DeliveryWaiting,
             TextKey::DeliveryDelivered,
+            TextKey::NavChat,
+            TextKey::NavPantheon,
+            TextKey::NavSettings,
+            TextKey::ContactsHeading,
+            TextKey::VerifiedBadge,
+            TextKey::MessagePlaceholder,
+            TextKey::SendButton,
+            TextKey::SettingsHeading,
+            TextKey::LanguageLabel,
+            TextKey::AnimationIntensityLabel,
+            TextKey::AnimationFrozenHint,
+            TextKey::FailClosedLabel,
+            TextKey::FailClosedActive,
+            TextKey::PantheonHeading,
+            TextKey::PantheonSubtitle,
+            TextKey::Pillar1Title,
+            TextKey::Pillar1Body,
+            TextKey::Pillar2Title,
+            TextKey::Pillar2Body,
+            TextKey::Pillar3Title,
+            TextKey::Pillar3Body,
+            TextKey::Pillar4Title,
+            TextKey::Pillar4Body,
         ];
 
         for lang in Language::ALL {
