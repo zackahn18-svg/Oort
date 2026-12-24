@@ -7,7 +7,11 @@ description = "Private peer-to-peer messenger. Privacy is natural."
 repository = "https://github.com/zackahn18-svg/Oort"
 
 [dependencies]
+argon2 = "0.5"
+blake3 = "1"
+chacha20poly1305 = "0.10"
 directories = "6"
+ed25519-dalek = "2"
 eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
     "default_fonts",
@@ -15,9 +19,11 @@ eframe = { version = "0.38", default-features = false, features = [
     "wgpu",
     "x11",
 ] }
+getrandom = "0.3"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 toml = "1"
+x25519-dalek = { version = "2", features = ["static_secrets", "zeroize"] }
 
 [profile.release]
 strip = true

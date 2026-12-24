@@ -4,6 +4,7 @@ mod bus;
 mod config;
 mod fastops;
 mod lang;
+mod vault;
 
 use bus::{Bus5Message, BusFabric};
 use config::Config;

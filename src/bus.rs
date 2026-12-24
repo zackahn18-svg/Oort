@@ -20,6 +20,7 @@ pub enum Bus0Message {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Bus1Message {
     StatusRequest,
+    Lock,
     ZeroizeKeys,
 }
 
