@@ -19,7 +19,7 @@ jobs:
     name: macOS (DMG)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -61,7 +61,7 @@ jobs:
           hdiutil create -volname "Oort" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort.dmg
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos
           path: dist/Oort.dmg
@@ -71,7 +71,7 @@ jobs:
     runs-on: ubuntu-latest
     container: fedora:latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Fedora build dependencies
         run: |
@@ -100,7 +100,7 @@ jobs:
           cargo generate-rpm
 
       - name: Upload Fedora artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: fedora
           path: target/generate-rpm/*.rpm
@@ -109,7 +109,7 @@ jobs:
     name: Debian (DEB)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Debian build dependencies
         run: |
@@ -132,7 +132,7 @@ jobs:
           cargo deb
 
       - name: Upload Debian artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: debian
           path: target/debian/*.deb
@@ -141,7 +141,7 @@ jobs:
     name: Windows (EXE)
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -155,7 +155,7 @@ jobs:
           Copy-Item target\release\oort.exe dist\oort.exe
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows
           path: dist/oort.exe
@@ -170,7 +170,7 @@ jobs:
       - windows
     steps:
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
@@ -187,7 +187,7 @@ jobs:
           cat checksums.b3
 
       - name: Upload BLAKE3 checksums
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: checksums
           path: dist/checksums.b3
