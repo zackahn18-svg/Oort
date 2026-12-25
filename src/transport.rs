@@ -33,6 +33,9 @@ const CONNECT_TIMEOUT_SECS: u64 = 10;
 const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const WRITE_TIMEOUT_SECS: u64 = 10;
 const TARPIT_WRITE_TIMEOUT_SECS: u64 = 5;
+const STREAM_CONNECT_TIMEOUT_SECS: u64 = 65;
+const MIN_I2P_DESTINATION_BYTES: usize = 387;
+const MAX_I2P_DESTINATION_BYTES: usize = 4_096;
 const MAX_CONCURRENT_TARPITS: usize = 64;
 const MAX_TRACKED_PEERS: usize = 256;
 const MAX_HOST_LEN: usize = 253;
@@ -587,6 +590,7 @@ pub struct I2pSamDriver {
     session_id: String,
     fail_closed: bool,
     io_timeout: Duration,
+    stream_connect_timeout: Duration,
 }
 
 impl I2pSamDriver {
@@ -601,11 +605,17 @@ impl I2pSamDriver {
             session_id: sanitize_token(&session_id.into()),
             fail_closed: config.fail_closed,
             io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+            stream_connect_timeout: Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS),
         })
     }
 
     pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
         self.io_timeout = timeout;
+        self
+    }
+
+    pub fn with_stream_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_connect_timeout = timeout;
         self
     }
 
@@ -687,8 +697,9 @@ impl I2pSamDriver {
         }
         check?;
 
-        // Lookup our public `.b32.i2p` / public destination via `NAMING LOOKUP NAME=ME`
-        // so private key material from `SESSION STATUS` is never kept in Bus 3.
+        // `NAMING LOOKUP NAME=ME` returns our full I2P Base64 Destination (never a `.b32.i2p`
+        // address). Convert it to canonical lowercase `<52-char>.b32.i2p` so `SessionReady` matches
+        // Bus 4 (`sync.rs`) and private key material from `SESSION STATUS` is never kept in Bus 3.
         let naming_reply = tokio::time::timeout(self.io_timeout, async {
             stream
                 .get_mut()
@@ -700,11 +711,12 @@ impl I2pSamDriver {
         .await
         .map_err(|_| TransportError::Timeout("SAMv3 NAMING LOOKUP"))??;
         ensure_sam_reply(&naming_reply, "NAMING REPLY")?;
-        let local_destination = extract_sam_kv(&naming_reply, "VALUE")
+        let raw_local_dest = extract_sam_kv(&naming_reply, "VALUE")
             .filter(|v| !v.is_empty())
             .ok_or_else(|| {
                 TransportError::SamProtocolError("NAMING REPLY missing VALUE".to_owned())
             })?;
+        let local_destination = i2p_destination_to_b32(&raw_local_dest)?;
 
         Ok(SamControlSession {
             control_stream: stream,
@@ -725,7 +737,8 @@ impl I2pSamDriver {
     }
 
     /// Performs `STREAM ACCEPT` on a dedicated SAM worker socket (zero local listening ports).
-    /// Returns the peer's I2P destination banner line followed by the live buffered stream.
+    /// Converts the peer's full I2P Base64 Destination banner (stripping optional SAM 3.2/3.3
+    /// `FROM_PORT=`/`TO_PORT=` suffixes) into canonical lowercase `<52-char>.b32.i2p`.
     pub async fn sam_stream_accept_on<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         raw_stream: S,
@@ -743,14 +756,16 @@ impl I2pSamDriver {
         .map_err(|_| TransportError::Timeout("SAMv3 STREAM ACCEPT setup"))??;
         ensure_sam_reply(&status, "STREAM STATUS")?;
 
-        // With SILENT=false, SAMv3 sends `<peer_destination>\n` as the first line once a peer connects.
+        // With SILENT=false, SAMv3 sends `<full_base64_dest> [FROM_PORT=n] [TO_PORT=n]\n`
+        // once a remote peer connects.
         let peer_line = read_sam_line(&mut stream).await?;
-        let peer_dest = peer_line.split_whitespace().next().unwrap_or("").to_owned();
-        if peer_dest.is_empty() {
+        let raw_peer_dest = peer_line.split_whitespace().next().unwrap_or("");
+        if raw_peer_dest.is_empty() {
             return Err(TransportError::SamProtocolError(
                 "missing peer destination on STREAM ACCEPT".to_owned(),
             ));
         }
+        let peer_dest = i2p_destination_to_b32(raw_peer_dest)?;
 
         Ok((peer_dest, stream))
     }
@@ -779,7 +794,8 @@ impl I2pSamDriver {
             "STREAM CONNECT ID={} DESTINATION={} SILENT=false\n",
             self.session_id, host
         );
-        let reply = tokio::time::timeout(self.io_timeout, async {
+        // SAMv3 specifies that routers may take ~1 minute for LeaseSet lookup and tunnel setup.
+        let reply = tokio::time::timeout(self.stream_connect_timeout, async {
             stream.get_mut().write_all(cmd.as_bytes()).await?;
             stream.get_mut().flush().await?;
             read_sam_line(stream).await
@@ -1064,6 +1080,7 @@ pub struct TransportRouter {
     ack_timeout: Duration,
     header_timeout: Duration,
     io_timeout: Duration,
+    stream_connect_timeout: Duration,
     tarpit: DripTarpit,
     limiter: InboundRateLimiter,
 }
@@ -1085,6 +1102,7 @@ impl TransportRouter {
             ack_timeout: Duration::from_secs(ACK_TIMEOUT_SECS),
             header_timeout: Duration::from_secs(HEADER_READ_TIMEOUT_SECS),
             io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+            stream_connect_timeout: Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS),
             tarpit: DripTarpit::default(),
             limiter: InboundRateLimiter::default(),
         })
@@ -1137,6 +1155,10 @@ impl TransportRouter {
 
     pub fn set_io_timeout(&mut self, timeout: Duration) {
         self.io_timeout = timeout;
+    }
+
+    pub fn set_stream_connect_timeout(&mut self, timeout: Duration) {
+        self.stream_connect_timeout = timeout;
     }
 
     /// Freezes all network egress/ingress immediately and drops any live SAMv3 session.
@@ -1226,7 +1248,8 @@ impl TransportRouter {
         let send_result = match route {
             RouteKind::I2pSam => {
                 let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
-                    .with_io_timeout(self.io_timeout);
+                    .with_io_timeout(self.io_timeout)
+                    .with_stream_connect_timeout(self.stream_connect_timeout);
                 driver
                     .send_with_ack(
                         &packet.destination,
@@ -1432,10 +1455,326 @@ fn extract_sam_kv(reply: &str, key: &str) -> Option<String> {
         .find_map(|tok| tok.strip_prefix(&prefix).map(str::to_owned))
 }
 
+/// Converts a full I2P SAMv3 Base64 Destination (516+ chars in I2P's `A-Za-z0-9-~` alphabet,
+/// decoding to 387..=4096 bytes) into its canonical lowercase `<52-char>.b32.i2p` address.
+///
+/// The I2P network defines `.b32.i2p` as `lowercase_base32_nopad(SHA-256(raw_destination)) + ".b32.i2p"`.
+pub fn i2p_destination_to_b32(base64_dest: &str) -> Result<String, TransportError> {
+    let raw = decode_i2p_base64(base64_dest)?;
+    if !(MIN_I2P_DESTINATION_BYTES..=MAX_I2P_DESTINATION_BYTES).contains(&raw.len()) {
+        return Err(TransportError::SamProtocolError(
+            "invalid I2P destination length".to_owned(),
+        ));
+    }
+    let digest = i2p_addr_sha256(&raw);
+    let mut b32 = encode_rfc4648_base32_lower_nopad(&digest);
+    b32.push_str(".b32.i2p");
+    Ok(b32)
+}
+
+/// Strictly decodes I2P's modified Base64 alphabet (`A-Z`, `a-z`, `0-9`, `-`, `~`, `=` padding).
+/// Rejects standard `+`/`/`, whitespace, invalid padding positions, and non-zero trailing pad bits.
+fn decode_i2p_base64(input: &str) -> Result<Vec<u8>, TransportError> {
+    let max_b64_len = MAX_I2P_DESTINATION_BYTES.div_ceil(3) * 4;
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > max_b64_len || !bytes.len().is_multiple_of(4) {
+        return Err(TransportError::SamProtocolError(
+            "invalid I2P Base64 destination length".to_owned(),
+        ));
+    }
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let last_chunk_start = bytes.len() - 4;
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx * 4 == last_chunk_start;
+        let b0 = chunk[0];
+        let b1 = chunk[1];
+        let b2 = chunk[2];
+        let b3 = chunk[3];
+
+        if b0 == b'=' || b1 == b'=' {
+            return Err(TransportError::SamProtocolError(
+                "invalid I2P Base64 padding".to_owned(),
+            ));
+        }
+
+        let v0 = i2p_base64_value(b0)?;
+        let v1 = i2p_base64_value(b1)?;
+
+        match (b2, b3) {
+            (b'=', b'=') => {
+                if !is_last || (v1 & 0x0F) != 0 {
+                    return Err(TransportError::SamProtocolError(
+                        "non-canonical I2P Base64 padding".to_owned(),
+                    ));
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+            }
+            (b'=', _) => {
+                return Err(TransportError::SamProtocolError(
+                    "invalid I2P Base64 padding".to_owned(),
+                ));
+            }
+            (_, b'=') => {
+                if !is_last {
+                    return Err(TransportError::SamProtocolError(
+                        "invalid I2P Base64 padding".to_owned(),
+                    ));
+                }
+                let v2 = i2p_base64_value(b2)?;
+                if (v2 & 0x03) != 0 {
+                    return Err(TransportError::SamProtocolError(
+                        "non-canonical I2P Base64 padding".to_owned(),
+                    ));
+                }
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+            }
+            _ => {
+                let v2 = i2p_base64_value(b2)?;
+                let v3 = i2p_base64_value(b3)?;
+                out.push((v0 << 2) | (v1 >> 4));
+                out.push((v1 << 4) | (v2 >> 2));
+                out.push((v2 << 6) | v3);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn i2p_base64_value(byte: u8) -> Result<u8, TransportError> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'-' => Ok(62),
+        b'~' => Ok(63),
+        _ => Err(TransportError::SamProtocolError(
+            "invalid character in I2P Base64 destination".to_owned(),
+        )),
+    }
+}
+
+/// Strictly for external I2P `.b32.i2p` wire-address derivation per the I2P addressing
+/// specification (`base32(SHA-256(raw_destination)) + ".b32.i2p"`).
+/// Never use this helper for Oort cryptography (which uses BLAKE3, Argon2id,
+/// ChaCha20-Poly1305, Ed25519, and X25519 exclusively).
+fn i2p_addr_sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = u64::try_from(data.len()).unwrap_or(0).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while (padded.len() % 64) != 56 {
+        padded.push(0x00);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let mut w = [0u32; 64];
+    for chunk in padded.chunks_exact(64) {
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let mut a = h[0];
+        let mut b = h[1];
+        let mut c = h[2];
+        let mut d = h[3];
+        let mut e = h[4];
+        let mut f = h[5];
+        let mut g = h[6];
+        let mut hh = h[7];
+
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+fn encode_rfc4648_base32_lower_nopad(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+    let mut out = String::with_capacity((bytes.len() * 8).div_ceil(5));
+    let mut buffer: u32 = 0;
+    let mut bits: u32 = 0;
+    for &byte in bytes {
+        buffer = (buffer << 8) | u32::from(byte);
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let idx = ((buffer >> bits) & 0x1F) as usize;
+            out.push(ALPHABET[idx] as char);
+        }
+    }
+    if bits > 0 {
+        let idx = ((buffer << (5 - bits)) & 0x1F) as usize;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+
+    const TEST_LOCAL_B32: &str = "yzgongppzb5b7ebl7sduz2m5vrhnhrnvr7wr3fdoz3xxr75mdvua.b32.i2p";
+    const TEST_PEER_B32: &str = "cfb4vdrvuxoh4ys46adm7oc63ypphxcupfzgzzxg3zitvx7iuiiq.b32.i2p";
+    const TEST_MIN_B32: &str = "gnfaqaobm4pb2nppy3k54yhopqoi56i5mgzkvkygchbc4y74ompa.b32.i2p";
+
+    fn test_local_dest_bytes() -> Vec<u8> {
+        (0..391).map(|i| ((i * 37 + 0xFB) & 0xFF) as u8).collect()
+    }
+
+    fn test_peer_dest_bytes() -> Vec<u8> {
+        (0..391).map(|i| ((i * 53 + 0xCE) & 0xFF) as u8).collect()
+    }
+
+    fn test_min_dest_bytes() -> Vec<u8> {
+        (0..387).map(|i| ((i * 19 + 0xFF) & 0xFF) as u8).collect()
+    }
+
+    fn encode_test_i2p_base64(raw: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~";
+        let mut out = String::with_capacity(raw.len().div_ceil(3) * 4);
+        for chunk in raw.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] } else { 0 };
+            out.push(ALPHABET[usize::from(b0 >> 2)] as char);
+            out.push(ALPHABET[usize::from(((b0 & 0x03) << 4) | (b1 >> 4))] as char);
+            if chunk.len() > 1 {
+                out.push(ALPHABET[usize::from(((b1 & 0x0F) << 2) | (b2 >> 6))] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(ALPHABET[usize::from(b2 & 0x3F)] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
 
     #[test]
     fn fail_closed_blocks_clearnet_and_non_loopback_bridges() {
@@ -1495,6 +1834,7 @@ mod tests {
             .expect("bind mock sam");
         let addr = listener.local_addr().expect("local addr");
         let expected_id = [0x5Au8; 32];
+        let local_b64 = encode_test_i2p_base64(&test_local_dest_bytes());
 
         let server = tokio::spawn(async move {
             // 1. Control socket: HELLO + SESSION CREATE + NAMING LOOKUP NAME=ME
@@ -1528,9 +1868,10 @@ mod tests {
                 .await
                 .expect("naming lookup");
             assert_eq!(line, "NAMING LOOKUP NAME=ME\n");
+            let naming_reply = format!("NAMING REPLY RESULT=OK NAME=ME VALUE={local_b64}\n");
             ctrl_reader
                 .get_mut()
-                .write_all(b"NAMING REPLY RESULT=OK NAME=ME VALUE=localnode.b32.i2p\n")
+                .write_all(naming_reply.as_bytes())
                 .await
                 .expect("naming ok");
 
@@ -1610,7 +1951,7 @@ mod tests {
         assert_eq!(
             bus4_rx.try_recv().ok(),
             Some(Bus4Message::Transport(TransportEvent::SessionReady {
-                local_destination: "localnode.b32.i2p".to_owned(),
+                local_destination: TEST_LOCAL_B32.to_owned(),
             }))
         );
         assert_eq!(
@@ -1645,6 +1986,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let inbound_id = [0x33u8; 32];
+        let peer_b64 = encode_test_i2p_base64(&test_peer_dest_bytes());
 
         let sam_mock = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.expect("accept worker");
@@ -1660,9 +2002,10 @@ mod tests {
             line.clear();
             reader.read_line(&mut line).await.expect("stream accept");
             assert_eq!(line, "STREAM ACCEPT ID=oortin SILENT=false\n");
+            let banner = format!("STREAM STATUS RESULT=OK\n{peer_b64} FROM_PORT=4096 TO_PORT=0\n");
             reader
                 .get_mut()
-                .write_all(b"STREAM STATUS RESULT=OK\npeerfriend.b32.i2p\n")
+                .write_all(banner.as_bytes())
                 .await
                 .expect("accept banner");
 
@@ -1689,7 +2032,7 @@ mod tests {
         };
         let driver = I2pSamDriver::new(&cfg, "oortin").expect("driver");
         let (peer_dest, mut stream) = driver.accept_inbound_stream().await.expect("accept");
-        assert_eq!(peer_dest, "peerfriend.b32.i2p");
+        assert_eq!(peer_dest, TEST_PEER_B32);
 
         let (bus4_tx, mut bus4_rx) = mpsc::channel(8);
         let tarpit = DripTarpit::new(Duration::from_millis(1), 3, 1);
@@ -1707,7 +2050,7 @@ mod tests {
         assert_eq!(
             outcome,
             InboundOutcome::Accepted {
-                peer_destination: Some("peerfriend.b32.i2p".to_owned()),
+                peer_destination: Some(TEST_PEER_B32.to_owned()),
                 msg_id: inbound_id,
             }
         );
@@ -1718,7 +2061,7 @@ mod tests {
         assert_eq!(
             bus4_rx.try_recv().ok(),
             Some(Bus4Message::Transport(TransportEvent::InboundCiphertext {
-                peer_destination: Some("peerfriend.b32.i2p".to_owned()),
+                peer_destination: Some(TEST_PEER_B32.to_owned()),
                 msg_id: inbound_id,
                 ciphertext: vec![9, 8, 7],
             }))
@@ -2025,5 +2368,236 @@ mod tests {
             Err(TransportError::SessionNotActive)
         );
         assert!(bus4_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn i2p_destination_to_b32_matches_spec_and_rejects_malformed_inputs() {
+        fn to_hex(bytes: &[u8]) -> String {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for b in bytes {
+                s.push_str(&format!("{b:02x}"));
+            }
+            s
+        }
+
+        assert_eq!(
+            to_hex(&i2p_addr_sha256(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            to_hex(&i2p_addr_sha256(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let local_b64 = encode_test_i2p_base64(&test_local_dest_bytes());
+        let peer_b64 = encode_test_i2p_base64(&test_peer_dest_bytes());
+        let min_b64 = encode_test_i2p_base64(&test_min_dest_bytes());
+
+        for (encoded, expected) in [
+            (&local_b64, TEST_LOCAL_B32),
+            (&peer_b64, TEST_PEER_B32),
+            (&min_b64, TEST_MIN_B32),
+        ] {
+            assert!(encoded.contains('-') && encoded.contains('~'));
+            let converted = i2p_destination_to_b32(encoded).expect("valid destination");
+            assert_eq!(converted.len(), 60);
+            assert_eq!(converted, expected);
+        }
+
+        // Short `.b32.i2p` strings and empty strings must fail closed.
+        for bad in ["", "peerfriend.b32.i2p", "AAAA"] {
+            assert!(matches!(
+                i2p_destination_to_b32(bad),
+                Err(TransportError::SamProtocolError(_))
+            ));
+        }
+
+        // Standard Base64 `+` and `/` must be rejected.
+        let with_plus = local_b64.replacen('-', "+", 1);
+        let with_slash = local_b64.replacen('~', "/", 1);
+        assert!(matches!(
+            i2p_destination_to_b32(&with_plus),
+            Err(TransportError::SamProtocolError(_))
+        ));
+        assert!(matches!(
+            i2p_destination_to_b32(&with_slash),
+            Err(TransportError::SamProtocolError(_))
+        ));
+
+        // Length bounds (< 387 bytes and > 4096 bytes) must fail closed.
+        let too_short = encode_test_i2p_base64(&vec![0x42u8; 386]);
+        let too_long = encode_test_i2p_base64(&vec![0x42u8; 4_097]);
+        assert!(matches!(
+            i2p_destination_to_b32(&too_short),
+            Err(TransportError::SamProtocolError(_))
+        ));
+        assert!(matches!(
+            i2p_destination_to_b32(&too_long),
+            Err(TransportError::SamProtocolError(_))
+        ));
+
+        // Length not divisible by 4 must fail closed.
+        let unaligned = &local_b64[..local_b64.len() - 1];
+        assert!(matches!(
+            i2p_destination_to_b32(unaligned),
+            Err(TransportError::SamProtocolError(_))
+        ));
+
+        // Non-canonical trailing pad bits in final `XX==` quartet must fail closed.
+        assert!(local_b64.ends_with("=="));
+        let mut non_canonical = local_b64.clone().into_bytes();
+        let pad_idx = non_canonical.len() - 3;
+        let orig_val = i2p_base64_value(non_canonical[pad_idx]).expect("valid b64 char");
+        let flipped_val = orig_val ^ 0x01;
+        let b64_alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~";
+        non_canonical[pad_idx] = b64_alphabet[usize::from(flipped_val)];
+        let non_canonical_str = String::from_utf8(non_canonical).expect("ascii");
+        assert!(matches!(
+            i2p_destination_to_b32(&non_canonical_str),
+            Err(TransportError::SamProtocolError(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_accept_full_i2p_destination_matches_sync_engine_b32_lookup() {
+        use crate::bus::Bus2Message;
+        use crate::sync::{
+            PeerEndpoint, SyncEngine, SyncError, SyncWirePacket, compute_message_id,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let peer_b64 = encode_test_i2p_base64(&test_peer_dest_bytes());
+        let timestamp = 1_700_000_000i64;
+        let nonce = [0x22u8; 12];
+        let ciphertext = vec![0xAA, 0xBB, 0xCC, 0xDD];
+        let wire_payload = SyncWirePacket::EncryptedMessage {
+            conversation_id: "dm-peer".to_owned(),
+            timestamp,
+            nonce,
+            ciphertext: ciphertext.clone(),
+        }
+        .encode()
+        .expect("encode sync packet");
+        let msg_id = compute_message_id("dm-peer", timestamp, &nonce, &ciphertext);
+
+        let wire_payload_mock = wire_payload.clone();
+        let sam_mock = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept worker");
+            let mut reader = BufReader::new(&mut sock);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello");
+            reader
+                .get_mut()
+                .write_all(b"HELLO REPLY RESULT=OK VERSION=3.3\n")
+                .await
+                .expect("hello ok");
+            line.clear();
+            reader.read_line(&mut line).await.expect("stream accept");
+            let banner = format!("STREAM STATUS RESULT=OK\n{peer_b64} FROM_PORT=12345 TO_PORT=0\n");
+            reader
+                .get_mut()
+                .write_all(banner.as_bytes())
+                .await
+                .expect("banner");
+            let data = encode_wire_frame(&WireFrame::Data {
+                msg_id,
+                ciphertext: wire_payload_mock,
+            })
+            .expect("encode data");
+            reader.get_mut().write_all(&data).await.expect("write data");
+            reader.get_mut().flush().await.expect("flush data");
+            read_wire_frame(&mut reader).await.expect("read ack")
+        });
+
+        let cfg = TransportConfig {
+            fail_closed: true,
+            sam_address: addr.to_string(),
+            tunnel_hops: 2,
+        };
+        let driver = I2pSamDriver::new(&cfg, "oortxbus").expect("driver");
+        let (peer_dest, mut stream) = driver.accept_inbound_stream().await.expect("accept");
+        assert_eq!(peer_dest, TEST_PEER_B32);
+
+        let (bus4_tx, mut bus4_rx) = mpsc::channel(8);
+        let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let _ = process_inbound_peer_stream(
+            &mut stream,
+            Some(peer_dest),
+            true,
+            &tarpit,
+            Duration::from_secs(2),
+            &bus4_tx,
+        )
+        .await
+        .expect("process inbound");
+        assert_eq!(
+            sam_mock.await.expect("join mock"),
+            WireFrame::Ack { msg_id }
+        );
+
+        let (bus2_tx, mut bus2_rx) = mpsc::channel(8);
+        let (bus3_tx, _bus3_rx) = mpsc::channel(8);
+        let mut sync = SyncEngine::new(bus2_tx, bus3_tx);
+        sync.set_clock_secs(1_700_000_010);
+        sync.set_conversation_peers(
+            "dm-peer",
+            [PeerEndpoint {
+                destination: TEST_PEER_B32.to_owned(),
+                ed25519_public: [1u8; 32],
+                x25519_public: [2u8; 32],
+                route_override: None,
+            }],
+        );
+
+        let inbound_bus4 = bus4_rx.try_recv().expect("bus4 event");
+        sync.handle_bus_message(inbound_bus4)
+            .await
+            .expect("sync accepts real I2P sender mapped to b32");
+
+        match bus2_rx.try_recv().expect("bus2 StoreMessage") {
+            Bus2Message::StoreMessage(record) => {
+                assert_eq!(record.conversation_id, "dm-peer");
+                assert_eq!(record.msg_id, msg_id);
+                assert_eq!(record.nonce, nonce);
+                assert_eq!(record.ciphertext, ciphertext);
+            }
+            other => panic!("expected StoreMessage, got {other:?}"),
+        }
+
+        // An unregistered peer's converted `.b32.i2p` must still be rejected.
+        let unreg_b32 =
+            i2p_destination_to_b32(&encode_test_i2p_base64(&test_min_dest_bytes())).expect("b32");
+        let rejected = sync
+            .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                peer_destination: Some(unreg_b32),
+                msg_id,
+                ciphertext: wire_payload,
+            }))
+            .await;
+        assert_eq!(rejected, Err(SyncError::UnauthorizedPeer));
+
+        // A broken SAM bridge emitting a short `.b32.i2p` instead of full Base64 must fail closed.
+        let (mut client, server) = tokio::io::duplex(256);
+        let bad_mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut client);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello");
+            reader
+                .get_mut()
+                .write_all(b"HELLO REPLY RESULT=OK VERSION=3.3\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.expect("accept");
+            reader
+                .get_mut()
+                .write_all(b"STREAM STATUS RESULT=OK\npeerfriend.b32.i2p\n")
+                .await
+                .unwrap();
+        });
+        let bad_res = driver.sam_stream_accept_on(server).await;
+        bad_mock.await.unwrap();
+        assert!(matches!(bad_res, Err(TransportError::SamProtocolError(_))));
     }
 }
