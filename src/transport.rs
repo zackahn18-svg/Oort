@@ -29,7 +29,13 @@ const MAX_FRAME_BYTES: usize = 65_536;
 const SAM_LINE_CAP: usize = 8_192;
 const ACK_TIMEOUT_SECS: u64 = 15;
 const HEADER_READ_TIMEOUT_SECS: u64 = 10;
+const CONNECT_TIMEOUT_SECS: u64 = 10;
+const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
+const WRITE_TIMEOUT_SECS: u64 = 10;
+const TARPIT_WRITE_TIMEOUT_SECS: u64 = 5;
 const MAX_CONCURRENT_TARPITS: usize = 64;
+const MAX_TRACKED_PEERS: usize = 256;
+const MAX_HOST_LEN: usize = 253;
 const TARPIT_BANNER: &[u8] = b"OORT-WAIT\r\n";
 
 /// Dedicated SAMv3 session material supplied once at session startup by Bus 1
@@ -157,6 +163,7 @@ pub enum TransportError {
     SamProtocolError(String),
     Socks5Error(String),
     TarpitExhausted,
+    Timeout(&'static str),
     Bus4Disconnected,
     Io(String),
 }
@@ -188,6 +195,7 @@ impl fmt::Display for TransportError {
             Self::SamProtocolError(msg) => write!(f, "SAMv3 bridge error: {msg}"),
             Self::Socks5Error(msg) => write!(f, "SOCKS5h proxy error: {msg}"),
             Self::TarpitExhausted => write!(f, "incoming peer closed during drip-feed tarpit"),
+            Self::Timeout(op) => write!(f, "transport operation timed out: {op}"),
             Self::Bus4Disconnected => write!(f, "Bus 4 sync channel is closed"),
             Self::Io(msg) => write!(f, "transport I/O error: {msg}"),
         }
@@ -240,7 +248,11 @@ pub fn resolve_route(
     fail_closed: bool,
 ) -> Result<RouteKind, TransportError> {
     let dest = sanitize_destination(destination)?;
-    let (host, _) = split_host_port(dest);
+    let (host, _port) = split_host_port(dest)?;
+
+    if !is_valid_host_chars(host) {
+        return Err(TransportError::ClearnetDestinationBlocked(dest.to_owned()));
+    }
 
     let route = match route_override.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("i2p") => RouteKind::I2pSam,
@@ -267,20 +279,30 @@ pub fn resolve_route(
         let lower = host.to_ascii_lowercase();
         match route {
             RouteKind::I2pSam => {
-                if !lower.ends_with(".b32.i2p") && !lower.ends_with(".i2p") {
+                if validate_overlay_host(host, ".b32.i2p").is_err()
+                    && (lower == "b32.i2p" || validate_overlay_host(host, ".i2p").is_err())
+                {
                     return Err(TransportError::ClearnetDestinationBlocked(dest.to_owned()));
                 }
             }
             RouteKind::TorSocks5 { .. } => {
-                if !lower.ends_with(".onion") {
-                    return Err(TransportError::RouteDestinationMismatch);
+                if validate_overlay_host(host, ".onion").is_err() {
+                    if lower.ends_with(".i2p")
+                        || lower.ends_with(".mesh")
+                        || lower.ends_with(".oort")
+                    {
+                        return Err(TransportError::RouteDestinationMismatch);
+                    }
+                    return Err(TransportError::ClearnetDestinationBlocked(dest.to_owned()));
                 }
             }
             RouteKind::CustomSocks5 { .. } => {
-                let allowed_overlay = lower.ends_with(".i2p")
-                    || lower.ends_with(".onion")
-                    || lower.ends_with(".mesh")
-                    || lower.ends_with(".oort");
+                let allowed_overlay = (lower != "b32.i2p"
+                    && validate_overlay_host(host, ".i2p").is_ok())
+                    || validate_overlay_host(host, ".b32.i2p").is_ok()
+                    || validate_overlay_host(host, ".onion").is_ok()
+                    || validate_overlay_host(host, ".mesh").is_ok()
+                    || validate_overlay_host(host, ".oort").is_ok();
                 if !allowed_overlay {
                     return Err(TransportError::ClearnetDestinationBlocked(dest.to_owned()));
                 }
@@ -298,6 +320,9 @@ pub fn resolve_route(
 pub fn encode_wire_frame(frame: &WireFrame) -> Result<Vec<u8>, TransportError> {
     match frame {
         WireFrame::Data { msg_id, ciphertext } => {
+            if ciphertext.is_empty() {
+                return Err(TransportError::InvalidFrameMagic);
+            }
             let body_len = MSG_ID_LEN.saturating_add(ciphertext.len());
             if body_len > MAX_FRAME_BYTES {
                 return Err(TransportError::FrameTooLarge(body_len));
@@ -341,7 +366,7 @@ pub async fn read_wire_frame<R: AsyncRead + Unpin>(
 
     match kind {
         FRAME_KIND_DATA => {
-            if body_len < MSG_ID_LEN {
+            if body_len <= MSG_ID_LEN {
                 return Err(TransportError::InvalidFrameMagic);
             }
             let mut msg_id = [0u8; MSG_ID_LEN];
@@ -372,8 +397,12 @@ async fn write_frame_and_await_ack<S: AsyncRead + AsyncWrite + Unpin>(
         msg_id: *msg_id,
         ciphertext: ciphertext.to_vec(),
     })?;
-    stream.write_all(&wire).await?;
-    stream.flush().await?;
+    tokio::time::timeout(ack_timeout, async {
+        stream.write_all(&wire).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| TransportError::Timeout("writing outbound wire frame"))??;
 
     let reply = tokio::time::timeout(ack_timeout, read_wire_frame(stream))
         .await
@@ -393,6 +422,7 @@ async fn write_frame_and_await_ack<S: AsyncRead + AsyncWrite + Unpin>(
 pub struct DripTarpit {
     pub byte_delay: Duration,
     pub max_bytes: usize,
+    pub write_timeout: Duration,
     slots: Arc<Semaphore>,
 }
 
@@ -407,8 +437,14 @@ impl DripTarpit {
         Self {
             byte_delay,
             max_bytes,
+            write_timeout: Duration::from_secs(TARPIT_WRITE_TIMEOUT_SECS),
             slots: Arc::new(Semaphore::new(max_concurrent.max(1))),
         }
+    }
+
+    pub fn with_write_timeout(mut self, timeout: Duration) -> Self {
+        self.write_timeout = timeout;
+        self
     }
 
     pub fn available_slots(&self) -> usize {
@@ -428,14 +464,13 @@ impl DripTarpit {
         let count = banner.len().min(self.max_bytes);
         for &byte in &banner[..count] {
             tokio::time::sleep(self.byte_delay).await;
-            writer
-                .write_all(&[byte])
-                .await
-                .map_err(|_| TransportError::TarpitExhausted)?;
-            writer
-                .flush()
-                .await
-                .map_err(|_| TransportError::TarpitExhausted)?;
+            tokio::time::timeout(self.write_timeout, async {
+                writer.write_all(&[byte]).await?;
+                writer.flush().await
+            })
+            .await
+            .map_err(|_| TransportError::TarpitExhausted)?
+            .map_err(|_| TransportError::TarpitExhausted)?;
         }
         Ok(Some(count))
     }
@@ -443,12 +478,15 @@ impl DripTarpit {
 
 /// Sliding-window inbound connection rate limiter (per-peer and global)
 /// determining when incoming streams are diverted into `DripTarpit`.
+/// Stores fixed 32-byte BLAKE3 digests of peer keys and enforces `max_tracked_peers`
+/// so floods of distinct destinations cannot cause unbounded memory growth.
 pub struct InboundRateLimiter {
     window: Duration,
     per_peer_max: usize,
     global_max: usize,
+    max_tracked_peers: usize,
     global_hits: VecDeque<Instant>,
-    peer_hits: HashMap<String, VecDeque<Instant>>,
+    peer_hits: HashMap<[u8; 32], VecDeque<Instant>>,
 }
 
 impl Default for InboundRateLimiter {
@@ -459,37 +497,57 @@ impl Default for InboundRateLimiter {
 
 impl InboundRateLimiter {
     pub fn new(window: Duration, per_peer_max: usize, global_max: usize) -> Self {
+        let global_max = global_max.max(1);
         Self {
             window,
             per_peer_max: per_peer_max.max(1),
-            global_max: global_max.max(1),
+            global_max,
+            max_tracked_peers: global_max.max(MAX_TRACKED_PEERS),
             global_hits: VecDeque::new(),
             peer_hits: HashMap::new(),
         }
     }
 
+    pub fn with_max_tracked_peers(mut self, max_peers: usize) -> Self {
+        self.max_tracked_peers = max_peers.max(1);
+        self
+    }
+
+    pub fn tracked_peer_count(&self) -> usize {
+        self.peer_hits.len()
+    }
+
     /// Records an inbound connection attempt at `now`. Returns `true` if allowed,
-    /// or `false` if global or per-peer limits were exceeded (triggering tarpit).
+    /// or `false` if global, per-peer, or tracked-peer limits were exceeded (triggering tarpit).
     pub fn allow(&mut self, peer: Option<&str>, now: Instant) -> bool {
         prune_older_than(&mut self.global_hits, now, self.window);
+        self.peer_hits.retain(|_, q| {
+            prune_older_than(q, now, self.window);
+            !q.is_empty()
+        });
+
         if self.global_hits.len() >= self.global_max {
             return false;
         }
 
         if let Some(peer_key) = peer {
-            let queue = self.peer_hits.entry(peer_key.to_owned()).or_default();
-            prune_older_than(queue, now, self.window);
-            if queue.len() >= self.per_peer_max {
-                return false;
+            let digest = *blake3::hash(peer_key.as_bytes()).as_bytes();
+            if let Some(queue) = self.peer_hits.get_mut(&digest) {
+                if queue.len() >= self.per_peer_max {
+                    return false;
+                }
+                queue.push_back(now);
+            } else {
+                if self.peer_hits.len() >= self.max_tracked_peers {
+                    return false;
+                }
+                let mut queue = VecDeque::with_capacity(1);
+                queue.push_back(now);
+                self.peer_hits.insert(digest, queue);
             }
-            queue.push_back(now);
         }
 
         self.global_hits.push_back(now);
-        self.peer_hits.retain(|_, q| {
-            prune_older_than(q, now, self.window);
-            !q.is_empty()
-        });
         true
     }
 }
@@ -528,6 +586,7 @@ pub struct I2pSamDriver {
     tunnel_hops: u8,
     session_id: String,
     fail_closed: bool,
+    io_timeout: Duration,
 }
 
 impl I2pSamDriver {
@@ -541,7 +600,13 @@ impl I2pSamDriver {
             tunnel_hops: config.tunnel_hops.clamp(1, 6),
             session_id: sanitize_token(&session_id.into()),
             fail_closed: config.fail_closed,
+            io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
         })
+    }
+
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
     }
 
     pub fn sam_bridge(&self) -> SocketAddr {
@@ -574,13 +639,24 @@ impl I2pSamDriver {
     pub async fn sam_hello<S: AsyncRead + AsyncWrite + Unpin>(
         stream: &mut BufReader<S>,
     ) -> Result<(), TransportError> {
-        stream
-            .get_mut()
-            .write_all(b"HELLO VERSION MIN=3.1 MAX=3.3\n")
-            .await?;
-        stream.get_mut().flush().await?;
-        let reply = read_sam_line(stream).await?;
-        ensure_sam_ok(&reply)
+        Self::sam_hello_with_timeout(stream, Duration::from_secs(HANDSHAKE_TIMEOUT_SECS)).await
+    }
+
+    async fn sam_hello_with_timeout<S: AsyncRead + AsyncWrite + Unpin>(
+        stream: &mut BufReader<S>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let reply = tokio::time::timeout(timeout, async {
+            stream
+                .get_mut()
+                .write_all(b"HELLO VERSION MIN=3.1 MAX=3.3\n")
+                .await?;
+            stream.get_mut().flush().await?;
+            read_sam_line(stream).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SAMv3 HELLO handshake"))??;
+        ensure_sam_reply(&reply, "HELLO REPLY")
     }
 
     /// Establishes the persistent SAMv3 control session on an open stream and
@@ -591,37 +667,44 @@ impl I2pSamDriver {
         mut material: SamSessionMaterial,
     ) -> Result<SamControlSession<S>, TransportError> {
         let mut stream = BufReader::new(raw_stream);
-        Self::sam_hello(&mut stream).await?;
+        Self::sam_hello_with_timeout(&mut stream, self.io_timeout).await?;
 
         let mut cmd = self.build_session_create_bytes(&mut material)?;
-        let write_res = stream.get_mut().write_all(&cmd).await;
+        let write_res = tokio::time::timeout(self.io_timeout, async {
+            stream.get_mut().write_all(&cmd).await?;
+            stream.get_mut().flush().await
+        })
+        .await;
         securezero(&mut cmd);
-        write_res?;
-        stream.get_mut().flush().await?;
+        write_res.map_err(|_| TransportError::Timeout("SAMv3 SESSION CREATE write"))??;
 
-        let mut reply = read_sam_line(&mut stream).await?;
-        let check = ensure_sam_ok(&reply);
-        if let Err(err) = check {
-            unsafe {
-                securezero(reply.as_bytes_mut());
-            }
-            return Err(err);
-        }
-
-        // Lookup our public `.b32.i2p` / public destination via `NAMING LOOKUP NAME=ME`
-        // so private key material from `SESSION STATUS` is never kept in Bus 3.
+        let mut reply = tokio::time::timeout(self.io_timeout, read_sam_line(&mut stream))
+            .await
+            .map_err(|_| TransportError::Timeout("SAMv3 SESSION CREATE reply"))??;
+        let check = ensure_sam_reply(&reply, "SESSION STATUS");
         unsafe {
             securezero(reply.as_bytes_mut());
         }
-        stream
-            .get_mut()
-            .write_all(b"NAMING LOOKUP NAME=ME\n")
-            .await?;
-        stream.get_mut().flush().await?;
-        let naming_reply = read_sam_line(&mut stream).await?;
-        ensure_sam_ok(&naming_reply)?;
-        let local_destination =
-            extract_sam_kv(&naming_reply, "VALUE").unwrap_or_else(|| "me.i2p".to_owned());
+        check?;
+
+        // Lookup our public `.b32.i2p` / public destination via `NAMING LOOKUP NAME=ME`
+        // so private key material from `SESSION STATUS` is never kept in Bus 3.
+        let naming_reply = tokio::time::timeout(self.io_timeout, async {
+            stream
+                .get_mut()
+                .write_all(b"NAMING LOOKUP NAME=ME\n")
+                .await?;
+            stream.get_mut().flush().await?;
+            read_sam_line(&mut stream).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SAMv3 NAMING LOOKUP"))??;
+        ensure_sam_reply(&naming_reply, "NAMING REPLY")?;
+        let local_destination = extract_sam_kv(&naming_reply, "VALUE")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                TransportError::SamProtocolError("NAMING REPLY missing VALUE".to_owned())
+            })?;
 
         Ok(SamControlSession {
             control_stream: stream,
@@ -635,7 +718,9 @@ impl I2pSamDriver {
         &self,
         material: SamSessionMaterial,
     ) -> Result<SamControlSession<TcpStream>, TransportError> {
-        let tcp = TcpStream::connect(self.sam_bridge).await?;
+        let tcp = tokio::time::timeout(self.io_timeout, TcpStream::connect(self.sam_bridge))
+            .await
+            .map_err(|_| TransportError::Timeout("connecting to SAMv3 bridge"))??;
         self.create_session_on_stream(tcp, material).await
     }
 
@@ -646,14 +731,17 @@ impl I2pSamDriver {
         raw_stream: S,
     ) -> Result<(String, BufReader<S>), TransportError> {
         let mut stream = BufReader::new(raw_stream);
-        Self::sam_hello(&mut stream).await?;
+        Self::sam_hello_with_timeout(&mut stream, self.io_timeout).await?;
 
         let cmd = format!("STREAM ACCEPT ID={} SILENT=false\n", self.session_id);
-        stream.get_mut().write_all(cmd.as_bytes()).await?;
-        stream.get_mut().flush().await?;
-
-        let status = read_sam_line(&mut stream).await?;
-        ensure_sam_ok(&status)?;
+        let status = tokio::time::timeout(self.io_timeout, async {
+            stream.get_mut().write_all(cmd.as_bytes()).await?;
+            stream.get_mut().flush().await?;
+            read_sam_line(&mut stream).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SAMv3 STREAM ACCEPT setup"))??;
+        ensure_sam_reply(&status, "STREAM STATUS")?;
 
         // With SILENT=false, SAMv3 sends `<peer_destination>\n` as the first line once a peer connects.
         let peer_line = read_sam_line(&mut stream).await?;
@@ -671,7 +759,9 @@ impl I2pSamDriver {
     pub async fn accept_inbound_stream(
         &self,
     ) -> Result<(String, BufReader<TcpStream>), TransportError> {
-        let tcp = TcpStream::connect(self.sam_bridge).await?;
+        let tcp = tokio::time::timeout(self.io_timeout, TcpStream::connect(self.sam_bridge))
+            .await
+            .map_err(|_| TransportError::Timeout("connecting to SAMv3 bridge"))??;
         self.sam_stream_accept_on(tcp).await
     }
 
@@ -682,17 +772,21 @@ impl I2pSamDriver {
         destination: &str,
     ) -> Result<(), TransportError> {
         let _ = resolve_route(destination, Some("i2p"), self.fail_closed)?;
-        let (host, _) = split_host_port(sanitize_destination(destination)?);
-        Self::sam_hello(stream).await?;
+        let (host, _) = split_host_port(sanitize_destination(destination)?)?;
+        Self::sam_hello_with_timeout(stream, self.io_timeout).await?;
 
         let cmd = format!(
             "STREAM CONNECT ID={} DESTINATION={} SILENT=false\n",
             self.session_id, host
         );
-        stream.get_mut().write_all(cmd.as_bytes()).await?;
-        stream.get_mut().flush().await?;
-        let reply = read_sam_line(stream).await?;
-        ensure_sam_ok(&reply)
+        let reply = tokio::time::timeout(self.io_timeout, async {
+            stream.get_mut().write_all(cmd.as_bytes()).await?;
+            stream.get_mut().flush().await?;
+            read_sam_line(stream).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SAMv3 STREAM CONNECT"))??;
+        ensure_sam_reply(&reply, "STREAM STATUS")
     }
 }
 
@@ -709,7 +803,10 @@ impl TransportDriver for I2pSamDriver {
         ack_timeout: Duration,
     ) -> DriverFuture<'a, ()> {
         Box::pin(async move {
-            let raw_stream = TcpStream::connect(self.sam_bridge).await?;
+            let raw_stream =
+                tokio::time::timeout(self.io_timeout, TcpStream::connect(self.sam_bridge))
+                    .await
+                    .map_err(|_| TransportError::Timeout("connecting to SAMv3 bridge"))??;
             let mut stream = BufReader::new(raw_stream);
             self.sam_stream_connect(&mut stream, destination).await?;
             write_frame_and_await_ack(&mut stream, msg_id, ciphertext, ack_timeout).await
@@ -725,6 +822,7 @@ pub struct Socks5OverlayDriver {
     driver_name: &'static str,
     route_tag: &'static str,
     fail_closed: bool,
+    io_timeout: Duration,
 }
 
 impl Socks5OverlayDriver {
@@ -737,6 +835,7 @@ impl Socks5OverlayDriver {
             driver_name: "tor-socks5h",
             route_tag: "tor",
             fail_closed,
+            io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
         })
     }
 
@@ -749,7 +848,13 @@ impl Socks5OverlayDriver {
             driver_name: "custom-socks5h",
             route_tag: "socks5",
             fail_closed,
+            io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
         })
+    }
+
+    pub fn with_io_timeout(mut self, timeout: Duration) -> Self {
+        self.io_timeout = timeout;
+        self
     }
 
     pub async fn socks5h_connect<S: AsyncRead + AsyncWrite + Unpin>(
@@ -757,6 +862,11 @@ impl Socks5OverlayDriver {
         host: &str,
         port: u16,
     ) -> Result<(), TransportError> {
+        if port == 0 {
+            return Err(TransportError::Socks5Error(
+                "invalid destination port 0".to_owned(),
+            ));
+        }
         let host_bytes = host.as_bytes();
         if host_bytes.is_empty() || host_bytes.len() > 255 {
             return Err(TransportError::Socks5Error(
@@ -783,7 +893,7 @@ impl Socks5OverlayDriver {
 
         let mut head = [0u8; 4];
         stream.read_exact(&mut head).await?;
-        if head[0] != 0x05 || head[1] != 0x00 {
+        if head[0] != 0x05 || head[1] != 0x00 || head[2] != 0x00 {
             return Err(TransportError::Socks5Error(format!(
                 "connect failed with code 0x{:02x}",
                 head[1]
@@ -829,10 +939,17 @@ impl TransportDriver for Socks5OverlayDriver {
                 format!("socks5:{}", self.proxy)
             };
             let _ = resolve_route(destination, Some(&override_spec), self.fail_closed)?;
-            let (host, port) = split_host_port(sanitize_destination(destination)?);
+            let (host, port) = split_host_port(sanitize_destination(destination)?)?;
 
-            let mut stream = TcpStream::connect(self.proxy).await?;
-            Self::socks5h_connect(&mut stream, host, port).await?;
+            let mut stream = tokio::time::timeout(self.io_timeout, TcpStream::connect(self.proxy))
+                .await
+                .map_err(|_| TransportError::Timeout("connecting to SOCKS5h proxy"))??;
+            tokio::time::timeout(
+                self.io_timeout,
+                Self::socks5h_connect(&mut stream, host, port),
+            )
+            .await
+            .map_err(|_| TransportError::Timeout("SOCKS5h handshake"))??;
             write_frame_and_await_ack(&mut stream, msg_id, ciphertext, ack_timeout).await
         })
     }
@@ -873,10 +990,6 @@ pub async fn process_inbound_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     match frame {
         WireFrame::Data { msg_id, ciphertext } => {
-            let ack = encode_wire_frame(&WireFrame::Ack { msg_id })?;
-            stream.write_all(&ack).await?;
-            stream.flush().await?;
-
             emit_bus4(
                 bus4_tx,
                 TransportEvent::InboundCiphertext {
@@ -886,6 +999,14 @@ pub async fn process_inbound_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
                 },
             )
             .await?;
+
+            let ack = encode_wire_frame(&WireFrame::Ack { msg_id })?;
+            tokio::time::timeout(header_timeout, async {
+                stream.write_all(&ack).await?;
+                stream.flush().await
+            })
+            .await
+            .map_err(|_| TransportError::Timeout("writing inbound ACK frame"))??;
 
             Ok(InboundOutcome::Accepted {
                 peer_destination,
@@ -942,6 +1063,7 @@ pub struct TransportRouter {
     shutdown: bool,
     ack_timeout: Duration,
     header_timeout: Duration,
+    io_timeout: Duration,
     tarpit: DripTarpit,
     limiter: InboundRateLimiter,
 }
@@ -962,6 +1084,7 @@ impl TransportRouter {
             shutdown: false,
             ack_timeout: Duration::from_secs(ACK_TIMEOUT_SECS),
             header_timeout: Duration::from_secs(HEADER_READ_TIMEOUT_SECS),
+            io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
             tarpit: DripTarpit::default(),
             limiter: InboundRateLimiter::default(),
         })
@@ -977,6 +1100,23 @@ impl TransportRouter {
 
     pub fn has_active_session(&self) -> bool {
         self.control_session.is_some()
+    }
+
+    /// Probes the persistent SAMv3 control socket without blocking.
+    /// Drops `control_session` and returns `false` if the bridge closed or errored.
+    pub fn check_control_session_alive(&mut self) -> bool {
+        let Some(ref session) = self.control_session else {
+            return false;
+        };
+        let mut probe = [0u8; 1];
+        match session.control_stream.get_ref().try_read(&mut probe) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
+            Ok(0) | Err(_) => {
+                self.control_session = None;
+                false
+            }
+            Ok(_) => true,
+        }
     }
 
     pub fn tarpit(&self) -> &DripTarpit {
@@ -995,6 +1135,10 @@ impl TransportRouter {
         self.ack_timeout = timeout;
     }
 
+    pub fn set_io_timeout(&mut self, timeout: Duration) {
+        self.io_timeout = timeout;
+    }
+
     /// Freezes all network egress/ingress immediately and drops any live SAMv3 session.
     pub fn freeze(&mut self) {
         self.frozen = true;
@@ -1010,7 +1154,8 @@ impl TransportRouter {
         if self.frozen || self.shutdown {
             return Err(TransportError::Frozen);
         }
-        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?;
+        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
+            .with_io_timeout(self.io_timeout);
         let session = driver.open_control_session(material).await?;
         let local_dest = session.local_destination().to_owned();
         self.control_session = Some(session);
@@ -1035,7 +1180,8 @@ impl TransportRouter {
             return Err(TransportError::SessionNotActive);
         }
 
-        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?;
+        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
+            .with_io_timeout(self.io_timeout);
         let (peer_dest, mut stream) = driver.accept_inbound_stream().await?;
         let allowed = self.limiter.allow(Some(&peer_dest), Instant::now());
 
@@ -1064,6 +1210,10 @@ impl TransportRouter {
             self.config.fail_closed,
         )?;
 
+        if matches!(route, RouteKind::I2pSam) && self.control_session.is_none() {
+            return Err(TransportError::SessionNotActive);
+        }
+
         emit_bus4(
             &self.bus4_tx,
             TransportEvent::OutboundWaiting {
@@ -1075,7 +1225,8 @@ impl TransportRouter {
 
         let send_result = match route {
             RouteKind::I2pSam => {
-                let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?;
+                let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
+                    .with_io_timeout(self.io_timeout);
                 driver
                     .send_with_ack(
                         &packet.destination,
@@ -1086,7 +1237,8 @@ impl TransportRouter {
                     .await
             }
             RouteKind::TorSocks5 { proxy } => {
-                let driver = Socks5OverlayDriver::new_tor(proxy, self.config.fail_closed)?;
+                let driver = Socks5OverlayDriver::new_tor(proxy, self.config.fail_closed)?
+                    .with_io_timeout(self.io_timeout);
                 driver
                     .send_with_ack(
                         &packet.destination,
@@ -1097,7 +1249,8 @@ impl TransportRouter {
                     .await
             }
             RouteKind::CustomSocks5 { proxy } => {
-                let driver = Socks5OverlayDriver::new_custom(proxy, self.config.fail_closed)?;
+                let driver = Socks5OverlayDriver::new_custom(proxy, self.config.fail_closed)?
+                    .with_io_timeout(self.io_timeout);
                 driver
                     .send_with_ack(
                         &packet.destination,
@@ -1156,6 +1309,20 @@ impl TransportRouter {
             }
         }
     }
+
+    /// Runs the Bus 3 message loop until `bus3_rx` closes or `Bus3Message::Shutdown` arrives.
+    pub async fn run(
+        &mut self,
+        mut bus3_rx: mpsc::Receiver<Bus3Message>,
+    ) -> Result<(), TransportError> {
+        while let Some(msg) = bus3_rx.recv().await {
+            let _ = self.handle_bus_message(msg).await;
+            if self.shutdown {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn sanitize_destination(raw: &str) -> Result<&str, TransportError> {
@@ -1178,14 +1345,51 @@ fn sanitize_token(raw: &str) -> String {
     }
 }
 
-fn split_host_port(dest: &str) -> (&str, u16) {
-    if let Some((host, port_str)) = dest.rsplit_once(':')
-        && !host.contains(':')
-        && let Ok(port) = port_str.parse::<u16>()
-    {
-        return (host, port);
+fn split_host_port(dest: &str) -> Result<(&str, u16), TransportError> {
+    if dest.contains('[') || dest.contains(']') {
+        return Err(TransportError::ClearnetDestinationBlocked(dest.to_owned()));
     }
-    (dest, DEFAULT_VIRTUAL_PORT)
+    if let Some((host, port_str)) = dest.rsplit_once(':') {
+        if host.contains(':') {
+            return Err(TransportError::ClearnetDestinationBlocked(dest.to_owned()));
+        }
+        let port = port_str
+            .parse::<u16>()
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| TransportError::ClearnetDestinationBlocked(dest.to_owned()))?;
+        return Ok((host, port));
+    }
+    Ok((dest, DEFAULT_VIRTUAL_PORT))
+}
+
+fn is_valid_host_chars(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= MAX_HOST_LEN
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+fn validate_overlay_host(host: &str, suffix: &str) -> Result<(), TransportError> {
+    if !is_valid_host_chars(host)
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return Err(TransportError::ClearnetDestinationBlocked(host.to_owned()));
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.starts_with('-') || label.ends_with('-') {
+            return Err(TransportError::ClearnetDestinationBlocked(host.to_owned()));
+        }
+    }
+    let lower = host.to_ascii_lowercase();
+    if lower.ends_with(suffix) && lower.len() > suffix.len() {
+        Ok(())
+    } else {
+        Err(TransportError::ClearnetDestinationBlocked(host.to_owned()))
+    }
 }
 
 async fn read_sam_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<String, TransportError> {
@@ -1202,13 +1406,19 @@ async fn read_sam_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<String
             "SAMv3 reply exceeded line cap".to_owned(),
         ));
     }
+    if !line.ends_with(b"\n") {
+        return Err(TransportError::SamProtocolError(
+            "truncated SAMv3 reply without newline".to_owned(),
+        ));
+    }
     let text = String::from_utf8(line)
         .map_err(|_| TransportError::SamProtocolError("non-UTF8 SAMv3 reply".to_owned()))?;
     Ok(text.trim().to_owned())
 }
 
-fn ensure_sam_ok(reply: &str) -> Result<(), TransportError> {
-    if reply.split_whitespace().any(|tok| tok == "RESULT=OK") {
+fn ensure_sam_reply(reply: &str, expected_prefix: &str) -> Result<(), TransportError> {
+    if reply.starts_with(expected_prefix) && reply.split_whitespace().any(|tok| tok == "RESULT=OK")
+    {
         Ok(())
     } else {
         Err(TransportError::SamProtocolError(reply.to_owned()))
@@ -1601,5 +1811,219 @@ mod tests {
                 ciphertext: vec![1, 2, 3, 4],
             }
         );
+    }
+
+    #[test]
+    fn resolve_route_rejects_bare_suffixes_zero_port_bad_chars_and_ipv6_brackets() {
+        for bad in [
+            ".b32.i2p",
+            "b32.i2p",
+            ".i2p",
+            "peer.b32.i2p:0",
+            "foo=bar.b32.i2p",
+            "peer..b32.i2p",
+            "-peer.b32.i2p",
+            "[::1]:7650",
+        ] {
+            assert!(
+                matches!(
+                    resolve_route(bad, None, true),
+                    Err(TransportError::ClearnetDestinationBlocked(_))
+                ),
+                "expected {bad:?} to be blocked"
+            );
+        }
+
+        assert!(matches!(
+            resolve_route(".onion", Some("tor"), true),
+            Err(TransportError::ClearnetDestinationBlocked(_))
+        ));
+        assert!(matches!(
+            resolve_route("onion.onion:0", Some("tor"), true),
+            Err(TransportError::ClearnetDestinationBlocked(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn empty_data_frame_is_rejected_and_tarpitted() {
+        let msg_id = [0x44u8; 32];
+        assert_eq!(
+            encode_wire_frame(&WireFrame::Data {
+                msg_id,
+                ciphertext: Vec::new(),
+            }),
+            Err(TransportError::InvalidFrameMagic)
+        );
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&FRAME_MAGIC);
+        raw.push(FRAME_KIND_DATA);
+        raw.extend_from_slice(&(MSG_ID_LEN as u32).to_be_bytes());
+        raw.extend_from_slice(&msg_id);
+
+        let mut slice = raw.as_slice();
+        assert_eq!(
+            read_wire_frame(&mut slice).await,
+            Err(TransportError::InvalidFrameMagic)
+        );
+
+        let (mut client, mut server) = tokio::io::duplex(64);
+        client.write_all(&raw).await.expect("write empty frame");
+        let (bus4_tx, mut bus4_rx) = mpsc::channel(4);
+        let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let outcome = process_inbound_peer_stream(
+            &mut server,
+            Some("empty.b32.i2p".to_owned()),
+            true,
+            &tarpit,
+            Duration::from_secs(1),
+            &bus4_tx,
+        )
+        .await
+        .expect("divert empty frame");
+        assert_eq!(outcome, InboundOutcome::Tarpitted { dripped_bytes: 2 });
+        assert!(bus4_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn inbound_does_not_ack_when_bus4_is_disconnected() {
+        let msg_id = [0x55u8; 32];
+        let (mut client, mut server) = tokio::io::duplex(128);
+        let frame = encode_wire_frame(&WireFrame::Data {
+            msg_id,
+            ciphertext: vec![1, 2, 3],
+        })
+        .expect("encode frame");
+        client.write_all(&frame).await.expect("write frame");
+        client.shutdown().await.expect("shutdown client write half");
+
+        let (bus4_tx, bus4_rx) = mpsc::channel(1);
+        drop(bus4_rx);
+
+        let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let res = process_inbound_peer_stream(
+            &mut server,
+            Some("peer.b32.i2p".to_owned()),
+            true,
+            &tarpit,
+            Duration::from_secs(1),
+            &bus4_tx,
+        )
+        .await;
+        assert_eq!(res, Err(TransportError::Bus4Disconnected));
+        drop(server);
+
+        let mut ack_buf = Vec::new();
+        client.read_to_end(&mut ack_buf).await.expect("read eof");
+        assert!(ack_buf.is_empty(), "must not send ACK if Bus 4 failed");
+    }
+
+    #[tokio::test]
+    async fn tarpit_releases_slot_when_write_times_out() {
+        let (client, mut server) = tokio::io::duplex(1);
+        // Fill the 1-byte duplex buffer so the next write blocks until timeout.
+        server.write_all(&[0xAA]).await.expect("fill buffer");
+
+        let tarpit = DripTarpit::new(Duration::from_millis(1), 4, 1)
+            .with_write_timeout(Duration::from_millis(30));
+        let res = tarpit
+            .drip_if_slot_available(&mut server, TARPIT_BANNER)
+            .await;
+        assert_eq!(res, Err(TransportError::TarpitExhausted));
+        assert_eq!(tarpit.available_slots(), 1);
+        drop(client);
+    }
+
+    #[test]
+    fn rate_limiter_prunes_on_reject_and_enforces_peer_cap() {
+        let mut limiter =
+            InboundRateLimiter::new(Duration::from_secs(10), 2, 10).with_max_tracked_peers(2);
+        let t0 = Instant::now();
+
+        assert!(limiter.allow(Some("a.b32.i2p"), t0));
+        assert!(limiter.allow(Some("b.b32.i2p"), t0));
+        assert_eq!(limiter.tracked_peer_count(), 2);
+
+        // New third distinct peer rejected at cap.
+        assert!(!limiter.allow(Some("c.b32.i2p"), t0));
+        assert_eq!(limiter.tracked_peer_count(), 2);
+
+        // After window expires, stale entries are pruned before checking cap.
+        let t1 = t0 + Duration::from_secs(11);
+        assert!(limiter.allow(Some("c.b32.i2p"), t1));
+        assert_eq!(limiter.tracked_peer_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn create_session_fails_closed_on_missing_naming_value_and_truncated_line() {
+        let cfg = TransportConfig::default();
+        let driver = I2pSamDriver::new(&cfg, "oortstrict").expect("driver");
+
+        // 1. NAMING REPLY missing VALUE= must fail closed.
+        let (mut client, server) = tokio::io::duplex(256);
+        let mock = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut client);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello");
+            reader
+                .get_mut()
+                .write_all(b"HELLO REPLY RESULT=OK VERSION=3.3\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.expect("create");
+            reader
+                .get_mut()
+                .write_all(b"SESSION STATUS RESULT=OK DESTINATION=Key\n")
+                .await
+                .unwrap();
+            line.clear();
+            reader.read_line(&mut line).await.expect("naming");
+            reader
+                .get_mut()
+                .write_all(b"NAMING REPLY RESULT=OK NAME=ME\n")
+                .await
+                .unwrap();
+        });
+        let mat = SamSessionMaterial::from_sam_base64("Key").expect("mat");
+        let res = driver.create_session_on_stream(server, mat).await;
+        mock.await.unwrap();
+        assert!(matches!(res, Err(TransportError::SamProtocolError(_))));
+
+        // 2. Truncated line without trailing newline must fail closed.
+        let (mut client2, server2) = tokio::io::duplex(256);
+        let mock2 = tokio::spawn(async move {
+            let mut reader = BufReader::new(&mut client2);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("hello");
+            reader
+                .get_mut()
+                .write_all(b"HELLO REPLY RESULT=OK VERSION=3.3")
+                .await
+                .unwrap();
+            let _ = reader.get_mut().shutdown().await;
+        });
+        let mat2 = SamSessionMaterial::from_sam_base64("Key").expect("mat2");
+        let res2 = driver.create_session_on_stream(server2, mat2).await;
+        mock2.await.unwrap();
+        assert!(matches!(res2, Err(TransportError::SamProtocolError(_))));
+    }
+
+    #[tokio::test]
+    async fn dispatch_i2p_without_session_returns_error_without_emitting_waiting() {
+        let cfg = TransportConfig::default();
+        let (bus4_tx, mut bus4_rx) = mpsc::channel(4);
+        let router = TransportRouter::new(cfg, "oortnosess", bus4_tx).expect("router");
+        let packet = OpaquePacket {
+            msg_id: [0x12u8; 32],
+            destination: "friend.b32.i2p".to_owned(),
+            route_override: None,
+            ciphertext_frame: vec![1, 2, 3],
+        };
+        assert_eq!(
+            router.dispatch_packet(&packet).await,
+            Err(TransportError::SessionNotActive)
+        );
+        assert!(bus4_rx.try_recv().is_err());
     }
 }
