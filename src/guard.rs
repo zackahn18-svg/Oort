@@ -350,6 +350,7 @@ fn detect_self_debugger_attached() -> bool {
 
 #[cfg(target_os = "windows")]
 fn detect_self_debugger_attached() -> bool {
+    #[link(name = "kernel32")]
     unsafe extern "system" {
         fn IsDebuggerPresent() -> i32;
     }

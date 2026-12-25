@@ -841,8 +841,10 @@ fn plot(img: &mut egui::ColorImage, x: i32, y: i32, color: egui::Color32) {
         return;
     }
     let (ux, uy) = (x as usize, y as usize);
-    if ux < img.size[0] && uy < img.size[1] {
-        img.pixels[uy * img.size[0] + ux] = color;
+    let width = img.width();
+    let height = img.height();
+    if ux < width && uy < height {
+        img.pixels_mut()[uy * width + ux] = color;
     }
 }
 
@@ -867,10 +869,13 @@ mod tests {
     #[test]
     fn sprite_sheet_runs_at_12_fps_with_transparent_background_and_localized_tiles() {
         let sheet = generate_spacesuit_friends_spritesheet();
-        assert_eq!(sheet.size, [SPRITE_SHEET_WIDTH, SPRITE_SHEET_HEIGHT]);
+        assert_eq!(
+            sheet.resolution(),
+            [SPRITE_SHEET_WIDTH, SPRITE_SHEET_HEIGHT]
+        );
         // Corner pixel stays transparent while astronaut pixels are opaque.
-        assert_eq!(sheet.pixels[0], egui::Color32::TRANSPARENT);
-        assert!(sheet.pixels.iter().any(|p| p.a() == 255));
+        assert_eq!(sheet.pixels()[0], egui::Color32::TRANSPARENT);
+        assert!(sheet.pixels().iter().any(|p| p.a() == 255));
 
         assert_eq!(sprite_frame_index(0.0), 0);
         assert_eq!(sprite_frame_index(1.0 / 12.0 + 0.001), 1);
