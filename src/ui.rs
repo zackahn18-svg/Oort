@@ -1,5 +1,6 @@
 use crate::config::Config;
 use crate::db::DeliveryStatus;
+use crate::guard::TamperDecision;
 use crate::lang::{Language, TextKey};
 use eframe::egui;
 use std::time::Duration;
@@ -116,6 +117,12 @@ struct BubbleItem {
     spring: Spring,
 }
 
+#[derive(Debug, Clone)]
+struct TamperModalState {
+    reason: String,
+    wipe_armed: bool,
+}
+
 /// Bus 5 — Presentation & Motion state.
 /// Isolated from cryptography (Bus 1), database handles (Bus 2), and networking (Bus 3).
 pub struct ChatUi {
@@ -126,6 +133,7 @@ pub struct ChatUi {
     draft: String,
     send_spring: Spring,
     tamper_banner: Option<String>,
+    tamper_modal: Option<TamperModalState>,
 }
 
 impl Default for ChatUi {
@@ -177,6 +185,7 @@ impl Default for ChatUi {
             draft: String::new(),
             send_spring: Spring::settled(0.0),
             tamper_banner: None,
+            tamper_modal: None,
         }
     }
 }
@@ -197,13 +206,23 @@ impl ChatUi {
         ctx.set_visuals(visuals);
     }
 
-    /// Surfaces a non-destructive tamper alert banner (Pillar 2: never auto-wipes).
+    /// Opens the urgent Bus 5 tamper-confirmation modal and top banner (Pillar 2: never auto-wipes).
     pub fn set_tamper_banner(&mut self, reason: String) {
-        self.tamper_banner = Some(reason);
+        self.tamper_banner = Some(reason.clone());
+        self.tamper_modal = Some(TamperModalState {
+            reason,
+            wipe_armed: false,
+        });
     }
 
-    /// Renders the complete Bus 5 interface and drives event-driven spring/gradient motion.
-    pub fn show(&mut self, ui: &mut egui::Ui, config: &mut Config) {
+    /// Returns `true` when the urgent tamper-confirmation modal is awaiting human input.
+    pub fn has_pending_tamper_modal(&self) -> bool {
+        self.tamper_modal.is_some()
+    }
+
+    /// Renders the complete Bus 5 interface, drives event-driven spring/gradient motion,
+    /// and returns `Some(TamperDecision)` if the human owner acted on an active tamper modal.
+    pub fn show(&mut self, ui: &mut egui::Ui, config: &mut Config) -> Option<TamperDecision> {
         let intensity = f32::from(config.ui.animation_intensity) / 100.0;
         let (time_secs, dt) = ui.input(|i| (i.time, i.stable_dt));
 
@@ -230,12 +249,16 @@ impl ChatUi {
             ActiveView::Settings => self.render_settings_view(ui, config, time_secs, intensity),
         }
 
+        let owner_decision = self.render_tamper_modal(ui.ctx(), lang);
+
         // Event-driven repaint scheduling: 0% intensity requests zero idle repaints.
         if springs_active {
             ui.request_repaint();
         } else if intensity > 0.0 {
             ui.request_repaint_after(Duration::from_millis(GRADIENT_FRAME_MS));
         }
+
+        owner_decision
     }
 
     fn render_sidebar(
@@ -422,6 +445,128 @@ impl ChatUi {
                         .color(WARM_CREAM),
                 );
             });
+    }
+
+    /// Renders the urgent centered Bus 5 tamper modal (`SPEC.md` Pillar 2 & Section 4).
+    /// Blocks background clicks and requires an explicit two-step owner confirmation before
+    /// emitting `TamperDecision::ConfirmEmergencyWipe`.
+    pub fn render_tamper_modal(
+        &mut self,
+        ctx: &egui::Context,
+        lang: Language,
+    ) -> Option<TamperDecision> {
+        let state = self.tamper_modal.as_ref()?.clone();
+        let mut wipe_armed = state.wipe_armed;
+        let mut chosen: Option<TamperDecision> = None;
+
+        let modal_frame = egui::Frame::NONE
+            .fill(CHALK_PEBBLE)
+            .stroke(egui::Stroke::new(2.5, MUTED_TERRACOTTA))
+            .corner_radius(egui::CornerRadius::same(18))
+            .inner_margin(egui::Margin::symmetric(24, 22));
+
+        egui::Modal::new(egui::Id::new("oorttampermodal"))
+            .backdrop_color(egui::Color32::from_black_alpha(150))
+            .frame(modal_frame)
+            .show(ctx, |ui| {
+                ui.set_max_width(480.0);
+
+                egui::Frame::NONE
+                    .fill(MUTED_TERRACOTTA)
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(
+                            egui::RichText::new(lang.text(TextKey::TamperModalTitle))
+                                .size(17.0)
+                                .strong()
+                                .color(WARM_CREAM),
+                        );
+                    });
+
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new(&state.reason)
+                        .size(13.5)
+                        .strong()
+                        .color(CHARCOAL_SLATE),
+                );
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(lang.text(TextKey::TamperModalBody))
+                        .size(13.0)
+                        .color(DUSTY_UMBER),
+                );
+
+                ui.add_space(16.0);
+
+                // Safe default action: keep all encrypted local files untouched while locked.
+                let keep_btn = egui::Button::new(
+                    egui::RichText::new(lang.text(TextKey::TamperKeepLockedButton))
+                        .size(14.0)
+                        .strong()
+                        .color(WARM_CREAM),
+                )
+                .fill(DESATURATED_SAGE)
+                .corner_radius(egui::CornerRadius::same(10))
+                .min_size(egui::vec2(ui.available_width(), 38.0));
+
+                if ui.add(keep_btn).clicked() {
+                    chosen = Some(TamperDecision::KeepEncryptedFilesLocked);
+                }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                // Explicit two-step hardware-owner confirmation before enabling destructive wipe.
+                ui.checkbox(
+                    &mut wipe_armed,
+                    egui::RichText::new(lang.text(TextKey::TamperArmWipeCheck))
+                        .size(12.5)
+                        .color(CHARCOAL_SLATE),
+                );
+                ui.add_space(8.0);
+
+                let wipe_fill = if wipe_armed {
+                    MUTED_TERRACOTTA
+                } else {
+                    WEATHERED_SANDSTONE
+                };
+                let wipe_fg = if wipe_armed { WARM_CREAM } else { DUSTY_UMBER };
+                let wipe_btn = egui::Button::new(
+                    egui::RichText::new(lang.text(TextKey::TamperConfirmWipeButton))
+                        .size(13.5)
+                        .strong()
+                        .color(wipe_fg),
+                )
+                .fill(wipe_fill)
+                .corner_radius(egui::CornerRadius::same(10))
+                .min_size(egui::vec2(ui.available_width(), 36.0));
+
+                if ui.add_enabled(wipe_armed, wipe_btn).clicked() {
+                    chosen = Some(TamperDecision::ConfirmEmergencyWipe);
+                }
+            });
+
+        if let Some(decision) = chosen {
+            self.tamper_modal = None;
+            self.tamper_banner = Some(match decision {
+                TamperDecision::KeepEncryptedFilesLocked => {
+                    lang.text(TextKey::TamperLockedBanner).to_owned()
+                }
+                TamperDecision::ConfirmEmergencyWipe => {
+                    lang.text(TextKey::TamperWipedBanner).to_owned()
+                }
+            });
+            Some(decision)
+        } else {
+            if let Some(ref mut modal) = self.tamper_modal {
+                modal.wipe_armed = wipe_armed;
+            }
+            None
+        }
     }
 
     fn render_chat_area(

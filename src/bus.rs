@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use crate::db::{ContactRecord, DeliveryStatus, MessageRecord, OutboxRecord};
+use crate::guard::TamperDecision;
 use crate::sync::{OutboundEnvelope, PeerEndpoint, SignedMemberAddition};
 use crate::transport::{OpaquePacket, SamSessionMaterial};
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,11 @@ pub const CHANNEL_CAPACITY: usize = 64;
 
 /// Bus 0 — Control & Guard (`guard.rs`).
 /// Supervisor compartment for self-integrity checks and coordinated lockouts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Bus0Message {
     Heartbeat,
     IntegrityAlert { detail: String },
+    OwnerDecision(TamperDecision),
     Shutdown,
 }
 

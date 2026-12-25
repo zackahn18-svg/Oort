@@ -85,6 +85,14 @@ pub enum TextKey {
     Pillar3Body,
     Pillar4Title,
     Pillar4Body,
+    IntroSkipHint,
+    TamperModalTitle,
+    TamperModalBody,
+    TamperKeepLockedButton,
+    TamperArmWipeCheck,
+    TamperConfirmWipeButton,
+    TamperLockedBanner,
+    TamperWipedBanner,
 }
 
 /// Returns the static localized string for `lang` and `key`.
@@ -229,6 +237,64 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
             "Cero anuncios, cero planes de pago, cero marcas corporativas y cero ruido."
         }
         (Language::Zh, TextKey::Pillar4Body) => "无广告、无付费等级、无商业植入、无多余水印。",
+
+        (Language::En, TextKey::IntroSkipHint) => "Click or press Esc to skip",
+        (Language::Es, TextKey::IntroSkipHint) => "Haz clic o pulsa Esc para omitir",
+        (Language::Zh, TextKey::IntroSkipHint) => "点击或按 Esc 跳过",
+
+        (Language::En, TextKey::TamperModalTitle) => "Integrity Alert — Vault Locked",
+        (Language::Es, TextKey::TamperModalTitle) => "Alerta de integridad — Bóveda bloqueada",
+        (Language::Zh, TextKey::TamperModalTitle) => "完整性警报 — 保险库已锁定",
+
+        (Language::En, TextKey::TamperModalBody) => {
+            "Keys were wiped from RAM and all network routes are frozen. Oort never deletes your files without your permission."
+        }
+        (Language::Es, TextKey::TamperModalBody) => {
+            "Las claves en RAM se borraron y las rutas de red están congeladas. Oort nunca borra tus archivos sin tu permiso."
+        }
+        (Language::Zh, TextKey::TamperModalBody) => {
+            "内存密钥已清零且网络通道已冻结。未经您的明确许可，Oort 绝不会删除任何本地文件。"
+        }
+
+        (Language::En, TextKey::TamperKeepLockedButton) => "Keep Encrypted Files (Stay Locked)",
+        (Language::Es, TextKey::TamperKeepLockedButton) => {
+            "Conservar archivos cifrados (mantener bloqueo)"
+        }
+        (Language::Zh, TextKey::TamperKeepLockedButton) => "保留加密文件（保持锁定）",
+
+        (Language::En, TextKey::TamperArmWipeCheck) => {
+            "I am the hardware owner and want to permanently overwrite local Oort data."
+        }
+        (Language::Es, TextKey::TamperArmWipeCheck) => {
+            "Soy el propietario del equipo y deseo sobrescribir permanentemente los datos locales."
+        }
+        (Language::Zh, TextKey::TamperArmWipeCheck) => {
+            "确认我是本机所有者，并希望永久覆写及删除本地 Oort 数据。"
+        }
+
+        (Language::En, TextKey::TamperConfirmWipeButton) => "Confirm Emergency Wipe",
+        (Language::Es, TextKey::TamperConfirmWipeButton) => "Confirmar borrado de emergencia",
+        (Language::Zh, TextKey::TamperConfirmWipeButton) => "确认紧急擦除",
+
+        (Language::En, TextKey::TamperLockedBanner) => {
+            "Vault keys zeroed in RAM & transport frozen — local encrypted files preserved."
+        }
+        (Language::Es, TextKey::TamperLockedBanner) => {
+            "Claves en RAM borradas y red congelada — archivos locales conservados."
+        }
+        (Language::Zh, TextKey::TamperLockedBanner) => {
+            "内存密钥已清零，网络已冻结 — 本地加密文件完好保留。"
+        }
+
+        (Language::En, TextKey::TamperWipedBanner) => {
+            "Owner-confirmed emergency wipe completed — RAM keys zeroed & transport frozen."
+        }
+        (Language::Es, TextKey::TamperWipedBanner) => {
+            "Borrado de emergencia confirmado completado — claves en RAM borradas y red congelada."
+        }
+        (Language::Zh, TextKey::TamperWipedBanner) => {
+            "已完成所有者确认的紧急擦除 — 内存密钥已清零且网络已冻结。"
+        }
     }
 }
 
@@ -276,6 +342,14 @@ mod tests {
             TextKey::Pillar3Body,
             TextKey::Pillar4Title,
             TextKey::Pillar4Body,
+            TextKey::IntroSkipHint,
+            TextKey::TamperModalTitle,
+            TextKey::TamperModalBody,
+            TextKey::TamperKeepLockedButton,
+            TextKey::TamperArmWipeCheck,
+            TextKey::TamperConfirmWipeButton,
+            TextKey::TamperLockedBanner,
+            TextKey::TamperWipedBanner,
         ];
 
         for lang in Language::ALL {

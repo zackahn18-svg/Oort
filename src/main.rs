@@ -4,21 +4,27 @@ mod bus;
 mod config;
 mod db;
 mod fastops;
+mod guard;
+mod intro;
 mod lang;
 mod sync;
 mod transport;
 mod ui;
 mod vault;
 
-use bus::{Bus5Message, BusFabric};
+use bus::{Bus0Message, Bus5Message, BusFabric};
 use config::Config;
 use eframe::egui;
+use guard::GuardSupervisor;
+use intro::StartupIntro;
 use lang::TextKey;
 use ui::{ChatUi, OCHRE_STONE};
 
 struct OortApp {
     config: Config,
     fabric: BusFabric,
+    guard: GuardSupervisor,
+    intro: StartupIntro,
     chat_ui: ChatUi,
 }
 
@@ -26,9 +32,21 @@ impl OortApp {
     fn new(cc: &eframe::CreationContext<'_>, config: Config, fabric: BusFabric) -> Self {
         ChatUi::apply_theme(&cc.egui_ctx);
 
+        let mut guard = GuardSupervisor::new(
+            fabric.senders.bus1.clone(),
+            fabric.senders.bus2.clone(),
+            fabric.senders.bus3.clone(),
+            fabric.senders.bus5.clone(),
+        );
+        let _ = guard.run_audit_once();
+
+        let intro = StartupIntro::new(config.ui.animation_intensity);
+
         Self {
             config,
             fabric,
+            guard,
+            intro,
             chat_ui: ChatUi::default(),
         }
     }
@@ -39,11 +57,18 @@ impl eframe::App for OortApp {
         OCHRE_STONE.to_normalized_gamma_f32()
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        while let Ok(bus0_msg) = self.fabric.receivers.bus0.try_recv() {
+            let _ = self.guard.handle_bus_message_now(bus0_msg);
+        }
+
         while let Ok(message) = self.fabric.receivers.bus5.try_recv() {
             match message {
                 Bus5Message::Ready => {}
                 Bus5Message::ShowTamperPrompt { reason } => {
+                    // If a tamper alert fires during the intro, immediately release intro GPU/RAM
+                    // resources so the urgent Pillar 2 owner-confirmation modal is never obscured.
+                    self.intro.skip_and_free(frame.wgpu_render_state());
                     self.chat_ui.set_tamper_banner(reason);
                 }
                 Bus5Message::NewEncryptedMessageAvailable { .. } => {
@@ -52,7 +77,24 @@ impl eframe::App for OortApp {
             }
         }
 
-        self.chat_ui.show(ui, &mut self.config);
+        if !self.chat_ui.has_pending_tamper_modal()
+            && self.intro.show(
+                ui,
+                frame.wgpu_render_state(),
+                self.config.language,
+                self.config.ui.animation_intensity,
+            )
+        {
+            return;
+        }
+
+        if let Some(decision) = self.chat_ui.show(ui, &mut self.config) {
+            let _ = self
+                .fabric
+                .senders
+                .bus0
+                .try_send(Bus0Message::OwnerDecision(decision));
+        }
     }
 }
 
