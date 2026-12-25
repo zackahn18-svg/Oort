@@ -2,6 +2,7 @@ use crate::config::Config;
 use crate::db::DeliveryStatus;
 use crate::guard::TamperDecision;
 use crate::lang::{Language, TextKey};
+use crate::sync::{emoji_fingerprint_string, safety_number};
 use eframe::egui;
 use std::time::Duration;
 
@@ -106,6 +107,7 @@ enum ActiveView {
 struct PeerItem {
     nickname: String,
     destination_short: String,
+    ed25519_public: [u8; 32],
     verified: bool,
 }
 
@@ -120,6 +122,7 @@ struct BubbleItem {
 #[derive(Debug, Clone)]
 struct TamperModalState {
     reason: String,
+    keys_wiped: bool,
     wipe_armed: bool,
 }
 
@@ -132,6 +135,7 @@ pub struct ChatUi {
     messages: Vec<Vec<BubbleItem>>,
     draft: String,
     send_spring: Spring,
+    show_verification_code: bool,
     tamper_banner: Option<String>,
     tamper_modal: Option<TamperModalState>,
 }
@@ -142,11 +146,13 @@ impl Default for ChatUi {
             PeerItem {
                 nickname: "Ada".to_owned(),
                 destination_short: "7x4k...9m2p.b32.i2p".to_owned(),
+                ed25519_public: *blake3::hash(b"oort.preview.ada").as_bytes(),
                 verified: true,
             },
             PeerItem {
                 nickname: "Soren".to_owned(),
                 destination_short: "3q8v...5n1c.b32.i2p".to_owned(),
+                ed25519_public: *blake3::hash(b"oort.preview.soren").as_bytes(),
                 verified: false,
             },
         ];
@@ -184,6 +190,7 @@ impl Default for ChatUi {
             messages,
             draft: String::new(),
             send_spring: Spring::settled(0.0),
+            show_verification_code: false,
             tamper_banner: None,
             tamper_modal: None,
         }
@@ -207,10 +214,12 @@ impl ChatUi {
     }
 
     /// Opens the urgent Bus 5 tamper-confirmation modal and top banner (Pillar 2: never auto-wipes).
-    pub fn set_tamper_banner(&mut self, reason: String) {
+    /// Claims keys were wiped only when `keys_wiped` is confirmed `true` by Bus 0.
+    pub fn set_tamper_banner(&mut self, reason: String, keys_wiped: bool) {
         self.tamper_banner = Some(reason.clone());
         self.tamper_modal = Some(TamperModalState {
             reason,
+            keys_wiped,
             wipe_armed: false,
         });
     }
@@ -493,8 +502,13 @@ impl ChatUi {
                         .color(CHARCOAL_SLATE),
                 );
                 ui.add_space(8.0);
+                let body_key = if state.keys_wiped {
+                    TextKey::TamperModalBody
+                } else {
+                    TextKey::TamperModalBodyUnconfirmed
+                };
                 ui.label(
-                    egui::RichText::new(lang.text(TextKey::TamperModalBody))
+                    egui::RichText::new(lang.text(body_key))
                         .size(13.0)
                         .color(DUSTY_UMBER),
                 );
@@ -551,10 +565,14 @@ impl ChatUi {
             });
 
         if let Some(decision) = chosen {
+            let keys_wiped = state.keys_wiped;
             self.tamper_modal = None;
             self.tamper_banner = Some(match decision {
-                TamperDecision::KeepEncryptedFilesLocked => {
+                TamperDecision::KeepEncryptedFilesLocked if keys_wiped => {
                     lang.text(TextKey::TamperLockedBanner).to_owned()
+                }
+                TamperDecision::KeepEncryptedFilesLocked => {
+                    lang.text(TextKey::TamperLockedBannerUnconfirmed).to_owned()
                 }
                 TamperDecision::ConfirmEmergencyWipe => {
                     lang.text(TextKey::TamperWipedBanner).to_owned()
@@ -579,6 +597,7 @@ impl ChatUi {
         let peer = &self.peers[self.selected_peer];
         let peer_name = peer.nickname.clone();
         let peer_dest = peer.destination_short.clone();
+        let peer_ed_pk = peer.ed25519_public;
         let peer_verified = peer.verified;
 
         egui::Panel::top("topbar")
@@ -604,30 +623,70 @@ impl ChatUi {
                         );
                     });
 
-                    if peer_verified {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let badge_fill = living_color(
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (base_color, accent_color, label) = if peer_verified {
+                            (
                                 DESATURATED_SAGE,
                                 SAGE_SOFT,
-                                time_secs,
-                                0.5,
-                                intensity,
-                            );
-                            egui::Frame::NONE
-                                .fill(badge_fill)
-                                .corner_radius(egui::CornerRadius::same(12))
-                                .inner_margin(egui::Margin::symmetric(10, 4))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new(lang.text(TextKey::VerifiedBadge))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(WARM_CREAM),
-                                    );
-                                });
-                        });
-                    }
+                                lang.text(TextKey::VerifiedBadge),
+                            )
+                        } else {
+                            (
+                                MUTED_CLAY_OCHRE,
+                                CLAY_OCHRE_WARM,
+                                lang.text(TextKey::VerificationCodeLabel),
+                            )
+                        };
+                        let badge_fill =
+                            living_color(base_color, accent_color, time_secs, 0.5, intensity);
+                        let toggle_btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .size(12.0)
+                                .strong()
+                                .color(WARM_CREAM),
+                        )
+                        .fill(badge_fill)
+                        .corner_radius(egui::CornerRadius::same(12));
+                        if ui.add(toggle_btn).clicked() {
+                            self.show_verification_code = !self.show_verification_code;
+                        }
+                    });
                 });
+
+                if self.show_verification_code {
+                    ui.add_space(10.0);
+                    egui::Frame::NONE
+                        .fill(CHALK_PEBBLE)
+                        .corner_radius(egui::CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(lang.text(TextKey::VerificationCodeLabel))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(DUSTY_UMBER),
+                            );
+                            ui.label(
+                                egui::RichText::new(emoji_fingerprint_string(&peer_ed_pk))
+                                    .size(14.5)
+                                    .color(CHARCOAL_SLATE),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(lang.text(TextKey::SafetyNumberLabel))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(DUSTY_UMBER),
+                            );
+                            ui.label(
+                                egui::RichText::new(safety_number(&peer_ed_pk))
+                                    .size(12.0)
+                                    .monospace()
+                                    .color(CHARCOAL_SLATE),
+                            );
+                        });
+                }
             });
 
         let mut should_send = false;

@@ -22,11 +22,13 @@ pub enum Bus0Message {
 
 /// Bus 1 — Vault & Key Enclave (`vault.rs`).
 /// Offline cryptographic compartment holding local key material in RAM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Bus1Message {
     StatusRequest,
     Lock,
     ZeroizeKeys,
+    /// Zeroizes all unlocked keys in RAM and terminates the Bus 1 enclave worker.
+    Shutdown,
 }
 
 /// Bus 2 — Local Storage (`db.rs`).
@@ -56,6 +58,13 @@ pub enum Bus3Message {
     StartSession(SamSessionMaterial),
     FreezeTransport,
     QueueOutbound(OpaquePacket),
+    /// Sent from Bus 4 (`sync.rs`) back to Bus 3 (`transport.rs`) so an inbound
+    /// `WireFrame::Ack` is written only after `sync.rs` validates and accepts the packet.
+    InboundDecision {
+        receipt_id: u64,
+        msg_id: [u8; 32],
+        accepted: bool,
+    },
     Shutdown,
 }
 
@@ -79,6 +88,9 @@ pub enum TransportEvent {
         reason: String,
     },
     InboundCiphertext {
+        /// Non-zero receipt token allocated by Bus 3 when an inbound stream is
+        /// waiting for `Bus3Message::InboundDecision` before writing `WireFrame::Ack`.
+        receipt_id: u64,
         peer_destination: Option<String>,
         msg_id: [u8; 32],
         ciphertext: Vec<u8>,
@@ -108,6 +120,8 @@ pub enum Bus5Message {
     Ready,
     ShowTamperPrompt {
         reason: String,
+        /// True only when Bus 0 confirmed that Bus 1 zeroized RAM keys / stopped the vault worker.
+        keys_wiped: bool,
     },
     NewEncryptedMessageAvailable {
         conversation_id: String,

@@ -8,12 +8,30 @@ use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use tokio::sync::mpsc;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 const VAULT_VERSION: u8 = 1;
 const VAULT_AAD: &[u8] = b"oort.vault.v1";
 const KEYFILE_CONTEXT: &str = "oort.vault.keyfile.v1";
 const TARPIT_CONTEXT: &str = "oort.vault.tarpit.v1";
+const PEER_WRAP_KDF_CONTEXT: &str = "oort.vault.peerwrap.v1";
+const PEER_WRAP_NONCE_CONTEXT: &str = "oort.vault.peerwrap.nonce.v1";
+const PEER_TAG_CONTEXT: &str = "oort.vault.peertag.v1";
+const PEER_PAYLOAD_AAD_CONTEXT: &str = "oort.vault.peerpayload.aad.v1";
+const PEER_SIG_CONTEXT: &[u8] = b"oort.vault.peersig.v1";
+const CONTACT_AAD_CONTEXT: &[u8] = b"oort.vault.contact.v1";
+const PEER_ENVELOPE_MAGIC: [u8; 4] = *b"OE2E";
+const PEER_ENVELOPE_VERSION: u8 = 1;
+const PEER_HEADER_FIXED_LEN: usize = 4 + 1 + 32 + 32 + 32 + 2; // 103 bytes
+const PEER_TAG_LEN: usize = 16;
+const PEER_WRAPPED_KEY_LEN: usize = 32 + 16; // 32B content key + 16B Poly1305 tag
+const PEER_WRAP_ENTRY_LEN: usize = PEER_TAG_LEN + PEER_WRAPPED_KEY_LEN; // 64 bytes
+const MAX_ENVELOPE_RECIPIENTS: usize = 256;
+const MAX_CONVERSATION_ID_LEN: usize = 128;
 const TOTP_STEP_SECS: u64 = 30;
 const BASE_BUNDLE_LEN: usize = 96;
 const TOTP_BUNDLE_LEN: usize = 128;
@@ -88,15 +106,47 @@ pub struct SealedBox {
     pub ciphertext: Vec<u8>,
 }
 
+/// Bound public identity pair `(Ed25519 signing key, X25519 key-exchange key)` for a peer.
+/// Verified together in `open_from_peer` to prevent key-misbinding attacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerIdentity {
+    pub ed25519_public: [u8; 32],
+    pub x25519_public: [u8; 32],
+}
+
+/// End-to-end encrypted peer or group message produced by Bus 1.
+/// Carries an ephemeral X25519 key, blinded per-recipient wrapped content keys,
+/// ChaCha20-Poly1305 ciphertext, and an Ed25519 sender signature.
+/// Drops directly into `sync::OutboundEnvelope` and `db::MessageRecord`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SealedPeerMessage {
+    pub nonce: [u8; 12],
+    pub ciphertext: Vec<u8>,
+}
+
+/// Decrypted peer or group message along with its verified sender identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedPeerMessage {
+    pub sender_ed25519_public: [u8; 32],
+    pub sender_x25519_public: [u8; 32],
+    pub plaintext: Vec<u8>,
+}
+
 /// Errors returned by Bus 1 enclave operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VaultError {
     Locked,
+    Terminated,
     InvalidPassphrase,
     MissingKeyfile,
     InvalidTotp,
     UnsupportedVersion,
     CorruptEnvelope,
+    InvalidPeerKey,
+    InvalidRecipients,
+    UnauthorizedSender,
+    InvalidSignature,
+    NotARecipient,
     RandomnessFailed,
     KdfFailed,
     CryptoFailed,
@@ -106,11 +156,17 @@ impl fmt::Display for VaultError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Locked => write!(f, "vault is locked"),
+            Self::Terminated => write!(f, "vault worker was terminated"),
             Self::InvalidPassphrase => write!(f, "invalid passphrase or keyfile"),
             Self::MissingKeyfile => write!(f, "keyfile is required to unlock this vault"),
             Self::InvalidTotp => write!(f, "invalid offline TOTP code"),
             Self::UnsupportedVersion => write!(f, "unsupported vault format version"),
             Self::CorruptEnvelope => write!(f, "corrupt vault key bundle"),
+            Self::InvalidPeerKey => write!(f, "invalid peer X25519 public key"),
+            Self::InvalidRecipients => write!(f, "invalid envelope recipient list"),
+            Self::UnauthorizedSender => write!(f, "sender identity is not authorized"),
+            Self::InvalidSignature => write!(f, "message Ed25519 signature verification failed"),
+            Self::NotARecipient => write!(f, "local vault is not a recipient of this message"),
             Self::RandomnessFailed => write!(f, "OS cryptographic randomness unavailable"),
             Self::KdfFailed => write!(f, "Argon2id key derivation failed"),
             Self::CryptoFailed => write!(f, "authenticated encryption failed"),
@@ -170,10 +226,18 @@ impl VaultEnclave {
     }
 
     /// Handles an inbound Bus 1 control message.
-    pub fn handle_bus_message(&mut self, msg: Bus1Message) {
+    /// Returns `false` when `Bus1Message::Shutdown` terminates the enclave worker.
+    pub fn handle_bus_message(&mut self, msg: Bus1Message) -> bool {
         match msg {
-            Bus1Message::StatusRequest => {}
-            Bus1Message::Lock | Bus1Message::ZeroizeKeys => self.zeroize_all(),
+            Bus1Message::StatusRequest => true,
+            Bus1Message::Lock | Bus1Message::ZeroizeKeys => {
+                self.zeroize_all();
+                true
+            }
+            Bus1Message::Shutdown => {
+                self.zeroize_all();
+                false
+            }
         }
     }
 
@@ -445,6 +509,333 @@ impl VaultEnclave {
             .map_err(|_| VaultError::CryptoFailed)
     }
 
+    /// Encrypts a serialized contact payload under the vault storage key, binding
+    /// `(contact_id, verified, created_at)` into ChaCha20-Poly1305 AAD so attackers
+    /// cannot swap rows across IDs or tamper with `verified` status on disk.
+    pub fn encrypt_contact(
+        &self,
+        contact_id: &str,
+        verified: bool,
+        created_at: i64,
+        plaintext_payload: &[u8],
+    ) -> Result<SealedBox, VaultError> {
+        let aad = contact_aad(contact_id, verified, created_at);
+        self.encrypt_local(plaintext_payload, &aad)
+    }
+
+    /// Decrypts and authenticates a contact payload bound to `(contact_id, verified, created_at)`.
+    pub fn decrypt_contact(
+        &self,
+        contact_id: &str,
+        verified: bool,
+        created_at: i64,
+        sealed: &SealedBox,
+    ) -> Result<Vec<u8>, VaultError> {
+        let aad = contact_aad(contact_id, verified, created_at);
+        self.decrypt_local(sealed, &aad)
+    }
+
+    /// End-to-end encrypts `plaintext` for one or more recipients (1:1 or group chat).
+    ///
+    /// - Generates a fresh ephemeral X25519 keypair and fresh 32-byte content key per message.
+    /// - Automatically wraps the content key to our own static X25519 key as well so sent
+    ///   history persisted in Bus 2 remains decryptable after restarts.
+    /// - Uses blinded per-recipient tags so wire observers cannot read recipient public keys.
+    /// - Combines ephemeral and static X25519 DH shared secrets via BLAKE3 KDF, rejecting
+    ///   all-zero low-order outputs.
+    /// - Signs the entire header, recipient wrap table, nonce, and ciphertext with Ed25519.
+    pub fn seal_for_peers(
+        &self,
+        conversation_id: &str,
+        timestamp: i64,
+        recipient_x25519_publics: &[[u8; 32]],
+        plaintext: &[u8],
+    ) -> Result<SealedPeerMessage, VaultError> {
+        let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
+        if conversation_id.is_empty() || conversation_id.len() > MAX_CONVERSATION_ID_LEN {
+            return Err(VaultError::CorruptEnvelope);
+        }
+        if recipient_x25519_publics.is_empty()
+            || recipient_x25519_publics.len() >= MAX_ENVELOPE_RECIPIENTS
+        {
+            return Err(VaultError::InvalidRecipients);
+        }
+
+        let signing = SigningKey::from_bytes(keys.ed25519_seed.as_array());
+        let sender_ed_pk = signing.verifying_key().to_bytes();
+        let sender_x_sk = StaticSecret::from(*keys.x25519_secret.as_array());
+        let sender_x_pk = X25519PublicKey::from(&sender_x_sk).to_bytes();
+
+        // Build a sorted, deduplicated recipient list that always includes our own X25519 key.
+        let mut recipients: Vec<[u8; 32]> = Vec::with_capacity(recipient_x25519_publics.len() + 1);
+        for pk in recipient_x25519_publics {
+            if cteq(pk, &[0u8; 32]) {
+                return Err(VaultError::InvalidPeerKey);
+            }
+            recipients.push(*pk);
+        }
+        recipients.push(sender_x_pk);
+        recipients.sort_unstable();
+        recipients.dedup();
+        if recipients.len() > MAX_ENVELOPE_RECIPIENTS {
+            return Err(VaultError::InvalidRecipients);
+        }
+
+        let mut payload_nonce = [0u8; 12];
+        fill_random(&mut payload_nonce)?;
+
+        let mut eph_seed = [0u8; 32];
+        fill_random(&mut eph_seed)?;
+        let eph_sk = StaticSecret::from(eph_seed);
+        securezero(&mut eph_seed);
+        let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
+
+        let mut raw_content_key = [0u8; 32];
+        fill_random(&mut raw_content_key)?;
+        let content_key = SecretBytes::new(raw_content_key);
+        securezero(&mut raw_content_key);
+
+        let wrap_count =
+            u16::try_from(recipients.len()).map_err(|_| VaultError::InvalidRecipients)?;
+        let header_len = PEER_HEADER_FIXED_LEN + usize::from(wrap_count) * PEER_WRAP_ENTRY_LEN;
+        let mut header = Vec::with_capacity(header_len);
+        header.extend_from_slice(&PEER_ENVELOPE_MAGIC);
+        header.push(PEER_ENVELOPE_VERSION);
+        header.extend_from_slice(&sender_ed_pk);
+        header.extend_from_slice(&sender_x_pk);
+        header.extend_from_slice(&eph_pk);
+        header.extend_from_slice(&wrap_count.to_be_bytes());
+
+        // Sort wrapped entries by their blinded tag so table order leaks nothing about identities.
+        let mut wrap_entries: Vec<([u8; PEER_TAG_LEN], [u8; PEER_WRAPPED_KEY_LEN])> =
+            Vec::with_capacity(recipients.len());
+        for rcpt_pk_bytes in &recipients {
+            let rcpt_pk = X25519PublicKey::from(*rcpt_pk_bytes);
+            let dh_eph = eph_sk.diffie_hellman(&rcpt_pk);
+            let dh_stat = sender_x_sk.diffie_hellman(&rcpt_pk);
+            let (wrap_key, wrap_nonce) = derive_peer_wrap_key_and_nonce(
+                dh_eph.as_bytes(),
+                dh_stat.as_bytes(),
+                &eph_pk,
+                &sender_x_pk,
+                rcpt_pk_bytes,
+                &payload_nonce,
+            )?;
+            let rcpt_tag = compute_recipient_tag(&eph_pk, &payload_nonce, rcpt_pk_bytes);
+            let wrap_cipher = ChaCha20Poly1305::new(Key::from_slice(wrap_key.as_slice()));
+            let wrapped = wrap_cipher
+                .encrypt(
+                    Nonce::from_slice(&wrap_nonce),
+                    Payload {
+                        msg: content_key.as_slice(),
+                        aad: &rcpt_tag,
+                    },
+                )
+                .map_err(|_| VaultError::CryptoFailed)?;
+            let wrapped_arr: [u8; PEER_WRAPPED_KEY_LEN] =
+                wrapped.try_into().map_err(|_| VaultError::CryptoFailed)?;
+            wrap_entries.push((rcpt_tag, wrapped_arr));
+        }
+        wrap_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        for (tag, wrapped) in wrap_entries {
+            header.extend_from_slice(&tag);
+            header.extend_from_slice(&wrapped);
+        }
+
+        let payload_aad =
+            compute_peer_payload_aad(conversation_id, timestamp, &payload_nonce, &header);
+        let body_cipher = ChaCha20Poly1305::new(Key::from_slice(content_key.as_slice()));
+        let body_ciphertext = body_cipher
+            .encrypt(
+                Nonce::from_slice(&payload_nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &payload_aad,
+                },
+            )
+            .map_err(|_| VaultError::CryptoFailed)?;
+
+        let sig_transcript = compute_peer_sig_transcript(
+            conversation_id,
+            timestamp,
+            &payload_nonce,
+            &header,
+            &body_ciphertext,
+        );
+        let sig = signing.sign(&sig_transcript).to_bytes();
+
+        let body_ct_len =
+            u32::try_from(body_ciphertext.len()).map_err(|_| VaultError::CorruptEnvelope)?;
+        let mut envelope_bytes = Vec::with_capacity(header.len() + 4 + body_ciphertext.len() + 64);
+        envelope_bytes.extend_from_slice(&header);
+        envelope_bytes.extend_from_slice(&body_ct_len.to_be_bytes());
+        envelope_bytes.extend_from_slice(&body_ciphertext);
+        envelope_bytes.extend_from_slice(&sig);
+
+        Ok(SealedPeerMessage {
+            nonce: payload_nonce,
+            ciphertext: envelope_bytes,
+        })
+    }
+
+    /// Verifies and decrypts an end-to-end encrypted peer or group message.
+    ///
+    /// - Strictly checks that `(sender_ed25519_public, sender_x25519_public)` matches an entry
+    ///   in `allowed_senders` or our own unlocked identity before verifying or decrypting.
+    /// - Verifies the Ed25519 sender signature over the entire envelope before any X25519 DH
+    ///   or ChaCha20-Poly1305 decryption.
+    pub fn open_from_peer(
+        &self,
+        conversation_id: &str,
+        timestamp: i64,
+        sealed: &SealedPeerMessage,
+        allowed_senders: &[PeerIdentity],
+    ) -> Result<OpenedPeerMessage, VaultError> {
+        let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
+        if conversation_id.is_empty() || conversation_id.len() > MAX_CONVERSATION_ID_LEN {
+            return Err(VaultError::CorruptEnvelope);
+        }
+
+        let bytes = sealed.ciphertext.as_slice();
+        if bytes.len() < PEER_HEADER_FIXED_LEN + 4 + 16 + 64 {
+            return Err(VaultError::CorruptEnvelope);
+        }
+        if bytes[0..4] != PEER_ENVELOPE_MAGIC || bytes[4] != PEER_ENVELOPE_VERSION {
+            return Err(VaultError::CorruptEnvelope);
+        }
+
+        let sender_ed_pk: [u8; 32] = bytes[5..37]
+            .try_into()
+            .map_err(|_| VaultError::CorruptEnvelope)?;
+        let sender_x_pk: [u8; 32] = bytes[37..69]
+            .try_into()
+            .map_err(|_| VaultError::CorruptEnvelope)?;
+        let eph_pk: [u8; 32] = bytes[69..101]
+            .try_into()
+            .map_err(|_| VaultError::CorruptEnvelope)?;
+        let wrap_count = u16::from_be_bytes([bytes[101], bytes[102]]) as usize;
+        if wrap_count == 0 || wrap_count > MAX_ENVELOPE_RECIPIENTS {
+            return Err(VaultError::CorruptEnvelope);
+        }
+
+        let header_len = PEER_HEADER_FIXED_LEN + wrap_count * PEER_WRAP_ENTRY_LEN;
+        if bytes.len() < header_len + 4 + 16 + 64 {
+            return Err(VaultError::CorruptEnvelope);
+        }
+        let header = &bytes[..header_len];
+        let body_ct_len = u32::from_be_bytes([
+            bytes[header_len],
+            bytes[header_len + 1],
+            bytes[header_len + 2],
+            bytes[header_len + 3],
+        ]) as usize;
+        let body_start = header_len + 4;
+        let expected_total = body_start
+            .checked_add(body_ct_len)
+            .and_then(|n| n.checked_add(64))
+            .ok_or(VaultError::CorruptEnvelope)?;
+        if body_ct_len < 16 || bytes.len() != expected_total {
+            return Err(VaultError::CorruptEnvelope);
+        }
+        let body_ciphertext = &bytes[body_start..body_start + body_ct_len];
+        let sig_bytes: [u8; 64] = bytes[body_start + body_ct_len..]
+            .try_into()
+            .map_err(|_| VaultError::CorruptEnvelope)?;
+
+        // Bind Ed25519 and X25519 sender keys together to prevent key-misbinding attacks.
+        let local_ed_pk = SigningKey::from_bytes(keys.ed25519_seed.as_array())
+            .verifying_key()
+            .to_bytes();
+        let local_x_sk = StaticSecret::from(*keys.x25519_secret.as_array());
+        let local_x_pk = X25519PublicKey::from(&local_x_sk).to_bytes();
+
+        let is_self = cteq(&sender_ed_pk, &local_ed_pk) & cteq(&sender_x_pk, &local_x_pk);
+        let mut sender_authorized = is_self;
+        for candidate in allowed_senders {
+            let match_ed = cteq(&sender_ed_pk, &candidate.ed25519_public);
+            let match_x = cteq(&sender_x_pk, &candidate.x25519_public);
+            sender_authorized |= match_ed & match_x;
+        }
+        if !sender_authorized {
+            return Err(VaultError::UnauthorizedSender);
+        }
+
+        // Verify the Ed25519 signature over header + body before any X25519 DH or AEAD unwrap.
+        let sig_transcript = compute_peer_sig_transcript(
+            conversation_id,
+            timestamp,
+            &sealed.nonce,
+            header,
+            body_ciphertext,
+        );
+        if !Self::verify(&sender_ed_pk, &sig_transcript, &sig_bytes) {
+            return Err(VaultError::InvalidSignature);
+        }
+
+        let expected_tag = compute_recipient_tag(&eph_pk, &sealed.nonce, &local_x_pk);
+        let mut matched_wrapped: Option<&[u8]> = None;
+        for idx in 0..wrap_count {
+            let entry_start = PEER_HEADER_FIXED_LEN + idx * PEER_WRAP_ENTRY_LEN;
+            let entry_tag = &header[entry_start..entry_start + PEER_TAG_LEN];
+            if cteq(entry_tag, &expected_tag) {
+                matched_wrapped =
+                    Some(&header[entry_start + PEER_TAG_LEN..entry_start + PEER_WRAP_ENTRY_LEN]);
+            }
+        }
+        let wrapped_ck = matched_wrapped.ok_or(VaultError::NotARecipient)?;
+
+        let dh_eph = local_x_sk.diffie_hellman(&X25519PublicKey::from(eph_pk));
+        let dh_stat = local_x_sk.diffie_hellman(&X25519PublicKey::from(sender_x_pk));
+        let (wrap_key, wrap_nonce) = derive_peer_wrap_key_and_nonce(
+            dh_eph.as_bytes(),
+            dh_stat.as_bytes(),
+            &eph_pk,
+            &sender_x_pk,
+            &local_x_pk,
+            &sealed.nonce,
+        )?;
+
+        let wrap_cipher = ChaCha20Poly1305::new(Key::from_slice(wrap_key.as_slice()));
+        let mut raw_ck = wrap_cipher
+            .decrypt(
+                Nonce::from_slice(&wrap_nonce),
+                Payload {
+                    msg: wrapped_ck,
+                    aad: &expected_tag,
+                },
+            )
+            .map_err(|_| VaultError::CryptoFailed)?;
+        if raw_ck.len() != 32 {
+            securezero(&mut raw_ck);
+            return Err(VaultError::CorruptEnvelope);
+        }
+        let mut ck_arr = [0u8; 32];
+        ck_arr.copy_from_slice(&raw_ck);
+        securezero(&mut raw_ck);
+        let content_key = SecretBytes::new(ck_arr);
+        securezero(&mut ck_arr);
+
+        let payload_aad =
+            compute_peer_payload_aad(conversation_id, timestamp, &sealed.nonce, header);
+        let body_cipher = ChaCha20Poly1305::new(Key::from_slice(content_key.as_slice()));
+        let plaintext = body_cipher
+            .decrypt(
+                Nonce::from_slice(&sealed.nonce),
+                Payload {
+                    msg: body_ciphertext,
+                    aad: &payload_aad,
+                },
+            )
+            .map_err(|_| VaultError::CryptoFailed)?;
+
+        Ok(OpenedPeerMessage {
+            sender_ed25519_public: sender_ed_pk,
+            sender_x25519_public: sender_x_pk,
+            plaintext,
+        })
+    }
+
     /// Computes a deterministic 32-byte BLAKE3 identity digest for verification UI.
     pub fn fingerprint(public_key: &[u8; 32]) -> [u8; 32] {
         *blake3::hash(public_key).as_bytes()
@@ -528,8 +919,235 @@ fn derive_kek(
     Ok(kek)
 }
 
+fn contact_aad(contact_id: &str, verified: bool, created_at: i64) -> Vec<u8> {
+    let id_bytes = contact_id.as_bytes();
+    let mut aad = Vec::with_capacity(CONTACT_AAD_CONTEXT.len() + 4 + id_bytes.len() + 1 + 8);
+    aad.extend_from_slice(CONTACT_AAD_CONTEXT);
+    aad.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(id_bytes);
+    aad.push(u8::from(verified));
+    aad.extend_from_slice(&created_at.to_be_bytes());
+    aad
+}
+
+fn derive_peer_wrap_key_and_nonce(
+    dh_eph: &[u8; 32],
+    dh_stat: &[u8; 32],
+    eph_pk: &[u8; 32],
+    sender_x_pk: &[u8; 32],
+    recipient_x_pk: &[u8; 32],
+    payload_nonce: &[u8; 12],
+) -> Result<(SecretBytes<32>, [u8; 12]), VaultError> {
+    // Reject all-zero low-order X25519 outputs before deriving any wrap key.
+    if cteq(dh_eph, &[0u8; 32]) || cteq(dh_stat, &[0u8; 32]) {
+        return Err(VaultError::InvalidPeerKey);
+    }
+    let mut kdf_in = [0u8; 32 + 32 + 32 + 32 + 32 + 12];
+    kdf_in[0..32].copy_from_slice(dh_eph);
+    kdf_in[32..64].copy_from_slice(dh_stat);
+    kdf_in[64..96].copy_from_slice(eph_pk);
+    kdf_in[96..128].copy_from_slice(sender_x_pk);
+    kdf_in[128..160].copy_from_slice(recipient_x_pk);
+    kdf_in[160..172].copy_from_slice(payload_nonce);
+
+    let mut raw_key = blake3::derive_key(PEER_WRAP_KDF_CONTEXT, &kdf_in);
+    let mut raw_nonce = blake3::derive_key(PEER_WRAP_NONCE_CONTEXT, &kdf_in);
+    securezero(&mut kdf_in);
+
+    let wrap_key = SecretBytes::new(raw_key);
+    securezero(&mut raw_key);
+    let mut wrap_nonce = [0u8; 12];
+    wrap_nonce.copy_from_slice(&raw_nonce[0..12]);
+    securezero(&mut raw_nonce);
+
+    Ok((wrap_key, wrap_nonce))
+}
+
+fn compute_recipient_tag(
+    eph_pk: &[u8; 32],
+    payload_nonce: &[u8; 12],
+    recipient_x_pk: &[u8; 32],
+) -> [u8; PEER_TAG_LEN] {
+    let mut hasher = blake3::Hasher::new_derive_key(PEER_TAG_CONTEXT);
+    hasher.update(eph_pk);
+    hasher.update(payload_nonce);
+    hasher.update(recipient_x_pk);
+    let digest = hasher.finalize();
+    let mut tag = [0u8; PEER_TAG_LEN];
+    tag.copy_from_slice(&digest.as_bytes()[0..PEER_TAG_LEN]);
+    tag
+}
+
+fn compute_peer_payload_aad(
+    conversation_id: &str,
+    timestamp: i64,
+    payload_nonce: &[u8; 12],
+    header: &[u8],
+) -> [u8; 32] {
+    let conv_bytes = conversation_id.as_bytes();
+    let mut hasher = blake3::Hasher::new_derive_key(PEER_PAYLOAD_AAD_CONTEXT);
+    hasher.update(&(conv_bytes.len() as u32).to_be_bytes());
+    hasher.update(conv_bytes);
+    hasher.update(&timestamp.to_be_bytes());
+    hasher.update(payload_nonce);
+    hasher.update(&(header.len() as u32).to_be_bytes());
+    hasher.update(header);
+    *hasher.finalize().as_bytes()
+}
+
+fn compute_peer_sig_transcript(
+    conversation_id: &str,
+    timestamp: i64,
+    payload_nonce: &[u8; 12],
+    header: &[u8],
+    body_ciphertext: &[u8],
+) -> Vec<u8> {
+    let conv_bytes = conversation_id.as_bytes();
+    let mut out = Vec::with_capacity(
+        PEER_SIG_CONTEXT.len()
+            + 4
+            + conv_bytes.len()
+            + 8
+            + 12
+            + 4
+            + header.len()
+            + 4
+            + body_ciphertext.len(),
+    );
+    out.extend_from_slice(PEER_SIG_CONTEXT);
+    out.extend_from_slice(&(conv_bytes.len() as u32).to_be_bytes());
+    out.extend_from_slice(conv_bytes);
+    out.extend_from_slice(&timestamp.to_be_bytes());
+    out.extend_from_slice(payload_nonce);
+    out.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    out.extend_from_slice(header);
+    out.extend_from_slice(&(body_ciphertext.len() as u32).to_be_bytes());
+    out.extend_from_slice(body_ciphertext);
+    out
+}
+
 fn fill_random(dest: &mut [u8]) -> Result<(), VaultError> {
     getrandom::fill(dest).map_err(|_| VaultError::RandomnessFailed)
+}
+
+/// Immediate out-of-band kill switch handed to Bus 0 (`guard.rs`).
+/// Drops and deterministically wipes `VaultEnclave` in RAM even if the Bus 1
+/// channel is full or congested.
+#[derive(Clone)]
+pub struct VaultKillSwitch {
+    enclave: Arc<Mutex<Option<VaultEnclave>>>,
+    terminated: Arc<AtomicBool>,
+}
+
+impl VaultKillSwitch {
+    /// Immediately zeroizes and removes the `VaultEnclave` from RAM, marking the
+    /// vault worker terminated so no further cryptographic operations can run.
+    pub fn terminate(&self) -> bool {
+        let mut slot = self.enclave.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut enclave) = slot.take() {
+            enclave.zeroize_all();
+        }
+        self.terminated.store(true, Ordering::SeqCst);
+        true
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.terminated.load(Ordering::SeqCst)
+    }
+}
+
+/// Handle to the live Bus 1 vault worker thread started at application launch.
+pub struct VaultHandle {
+    enclave: Arc<Mutex<Option<VaultEnclave>>>,
+    terminated: Arc<AtomicBool>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl VaultHandle {
+    pub fn is_alive(&self) -> bool {
+        !self.terminated.load(Ordering::SeqCst)
+    }
+
+    /// Executes a synchronous enclave operation while the vault worker is alive.
+    /// Returns `Err(VaultError::Terminated)` once Bus 0 has terminated the vault.
+    pub fn with_enclave<T>(
+        &self,
+        f: impl FnOnce(&mut VaultEnclave) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        if self.terminated.load(Ordering::SeqCst) {
+            return Err(VaultError::Terminated);
+        }
+        let mut slot = self.enclave.lock().unwrap_or_else(|e| e.into_inner());
+        let enclave = slot.as_mut().ok_or(VaultError::Terminated)?;
+        f(enclave)
+    }
+
+    /// Waits for the vault worker thread to finish exiting after `Bus1Message::Shutdown`.
+    pub fn join(&mut self) {
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawns a dedicated Bus 1 vault listener thread that actively drains `bus1_rx`
+/// from application startup and immediately wipes keys and exits on `Bus1Message::Shutdown`
+/// or when `bus1_rx` closes.
+pub struct VaultWorker;
+
+impl VaultWorker {
+    pub fn spawn(
+        mut bus1_rx: mpsc::Receiver<Bus1Message>,
+        tarpit: TarpitPolicy,
+    ) -> (VaultHandle, VaultKillSwitch) {
+        let enclave = Arc::new(Mutex::new(Some(VaultEnclave::new(tarpit))));
+        let terminated = Arc::new(AtomicBool::new(false));
+
+        let thread_enclave = Arc::clone(&enclave);
+        let thread_terminated = Arc::clone(&terminated);
+
+        let join_handle = std::thread::Builder::new()
+            .name("oortvault".to_owned())
+            .spawn(move || {
+                while let Some(msg) = bus1_rx.blocking_recv() {
+                    let keep_running = {
+                        let mut slot = thread_enclave.lock().unwrap_or_else(|e| e.into_inner());
+                        match slot.as_mut() {
+                            Some(vault) => {
+                                let cont = vault.handle_bus_message(msg);
+                                if !cont {
+                                    if let Some(mut v) = slot.take() {
+                                        v.zeroize_all();
+                                    }
+                                }
+                                cont
+                            }
+                            None => false,
+                        }
+                    };
+                    if !keep_running {
+                        break;
+                    }
+                }
+                let mut slot = thread_enclave.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mut vault) = slot.take() {
+                    vault.zeroize_all();
+                }
+                thread_terminated.store(true, Ordering::SeqCst);
+            })
+            .expect("spawn Bus 1 vault worker thread");
+
+        let handle = VaultHandle {
+            enclave: Arc::clone(&enclave),
+            terminated: Arc::clone(&terminated),
+            join_handle: Some(join_handle),
+        };
+        let kill_switch = VaultKillSwitch {
+            enclave,
+            terminated,
+        };
+        (handle, kill_switch)
+    }
 }
 
 #[cfg(test)]
@@ -551,7 +1169,7 @@ mod tests {
         assert!(vault.is_unlocked());
 
         let pubkey_before = vault.ed25519_public_key().expect("public key");
-        vault.handle_bus_message(Bus1Message::ZeroizeKeys);
+        assert!(vault.handle_bus_message(Bus1Message::ZeroizeKeys));
         assert!(!vault.is_unlocked());
         assert_eq!(vault.ed25519_public_key(), Err(VaultError::Locked));
 
@@ -567,6 +1185,8 @@ mod tests {
             vault.ed25519_public_key().expect("public key"),
             pubkey_before
         );
+        assert!(!vault.handle_bus_message(Bus1Message::Shutdown));
+        assert!(!vault.is_unlocked());
     }
 
     #[test]
@@ -637,5 +1257,155 @@ mod tests {
             alice.decrypt_local(&sealed, b"db.row.2"),
             Err(VaultError::CryptoFailed)
         );
+
+        // Contact AAD binds id, verified flag, and created_at.
+        let c_sealed = alice
+            .encrypt_contact("peer1", false, 1_700_000_000, b"Ada Lovelace")
+            .expect("encrypt contact");
+        assert_eq!(
+            alice
+                .decrypt_contact("peer1", false, 1_700_000_000, &c_sealed)
+                .expect("decrypt contact"),
+            b"Ada Lovelace"
+        );
+        assert_eq!(
+            alice.decrypt_contact("peer1", true, 1_700_000_000, &c_sealed),
+            Err(VaultError::CryptoFailed)
+        );
+        assert_eq!(
+            alice.decrypt_contact("peer2", false, 1_700_000_000, &c_sealed),
+            Err(VaultError::CryptoFailed)
+        );
+    }
+
+    #[test]
+    fn peer_and_group_e2ee_round_trip_auth_and_tamper_resistance() {
+        let mut alice = VaultEnclave::new(TarpitPolicy::for_testing());
+        let mut bob = VaultEnclave::new(TarpitPolicy::for_testing());
+        let mut soren = VaultEnclave::new(TarpitPolicy::for_testing());
+        let mut mallory = VaultEnclave::new(TarpitPolicy::for_testing());
+        alice.create(b"alice", None, false).unwrap();
+        bob.create(b"bob", None, false).unwrap();
+        soren.create(b"soren", None, false).unwrap();
+        mallory.create(b"mallory", None, false).unwrap();
+
+        let alice_id = PeerIdentity {
+            ed25519_public: alice.ed25519_public_key().unwrap(),
+            x25519_public: alice.x25519_public_key().unwrap(),
+        };
+        let bob_x = bob.x25519_public_key().unwrap();
+        let soren_x = soren.x25519_public_key().unwrap();
+        let mallory_id = PeerIdentity {
+            ed25519_public: mallory.ed25519_public_key().unwrap(),
+            x25519_public: mallory.x25519_public_key().unwrap(),
+        };
+
+        let secret_text = b"Quiet tunnel up. Nothing personal leaves your computer.";
+        let ts = 1_700_000_500i64;
+        let sealed1 = alice
+            .seal_for_peers("grp1", ts, &[bob_x, soren_x], secret_text)
+            .expect("seal group msg");
+        let sealed2 = alice
+            .seal_for_peers("grp1", ts, &[bob_x, soren_x], secret_text)
+            .expect("seal second msg");
+
+        // Fresh ephemeral X25519 key + random nonce/content key per message.
+        assert_ne!(sealed1.nonce, sealed2.nonce);
+        assert_ne!(sealed1.ciphertext, sealed2.ciphertext);
+        // Recipient static X25519 keys must not appear verbatim in the blinded wrap table.
+        assert!(!sealed1.ciphertext.windows(32).any(|w| w == bob_x));
+        assert!(!sealed1.ciphertext.windows(32).any(|w| w == soren_x));
+
+        // Bob, Soren, and Alice (self-history decrypt) all recover exact plaintext.
+        for reader in [&bob, &soren, &alice] {
+            let opened = reader
+                .open_from_peer("grp1", ts, &sealed1, &[alice_id])
+                .expect("authorized reader decrypts");
+            assert_eq!(opened.plaintext, secret_text);
+            assert_eq!(opened.sender_ed25519_public, alice_id.ed25519_public);
+            assert_eq!(opened.sender_x25519_public, alice_id.x25519_public);
+        }
+
+        // Outsider Mallory cannot decrypt even if she knows Alice's public keys.
+        assert_eq!(
+            mallory.open_from_peer("grp1", ts, &sealed1, &[alice_id]),
+            Err(VaultError::NotARecipient)
+        );
+
+        // Unauthorized sender / identity-misbinding rejected before DH/AEAD.
+        let mismatched_id = PeerIdentity {
+            ed25519_public: alice_id.ed25519_public,
+            x25519_public: mallory_id.x25519_public,
+        };
+        assert_eq!(
+            bob.open_from_peer("grp1", ts, &sealed1, &[mismatched_id]),
+            Err(VaultError::UnauthorizedSender)
+        );
+
+        // Tampering with conversation_id, timestamp, or body ciphertext fails signature check.
+        assert_eq!(
+            bob.open_from_peer("grp2", ts, &sealed1, &[alice_id]),
+            Err(VaultError::InvalidSignature)
+        );
+        assert_eq!(
+            bob.open_from_peer("grp1", ts + 1, &sealed1, &[alice_id]),
+            Err(VaultError::InvalidSignature)
+        );
+        let mut tampered = sealed1.clone();
+        let body_idx = tampered.ciphertext.len() - 70;
+        tampered.ciphertext[body_idx] ^= 0x01;
+        assert_eq!(
+            bob.open_from_peer("grp1", ts, &tampered, &[alice_id]),
+            Err(VaultError::InvalidSignature)
+        );
+
+        // Low-order all-zero recipient key is rejected.
+        assert_eq!(
+            alice.seal_for_peers("grp1", ts, &[[0u8; 32]], secret_text),
+            Err(VaultError::InvalidPeerKey)
+        );
+    }
+
+    #[test]
+    fn vault_worker_shuts_down_and_zeroizes_on_bus1_shutdown_and_kill_switch() {
+        let (tx, rx) = mpsc::channel(4);
+        let (mut handle, kill) = VaultWorker::spawn(rx, TarpitPolicy::for_testing());
+        assert!(handle.is_alive());
+        assert!(!kill.is_terminated());
+
+        handle
+            .with_enclave(|v| {
+                let _ = v.create(b"worker-pass", None, false)?;
+                Ok(())
+            })
+            .expect("create inside worker");
+
+        tx.try_send(Bus1Message::Shutdown).expect("send shutdown");
+        handle.join();
+        assert!(!handle.is_alive());
+        assert!(kill.is_terminated());
+        assert_eq!(
+            handle.with_enclave(|v| Ok(v.is_unlocked())),
+            Err(VaultError::Terminated)
+        );
+
+        // Kill switch also immediately wipes & terminates even without sending on the channel.
+        let (tx2, rx2) = mpsc::channel(4);
+        let (mut handle2, kill2) = VaultWorker::spawn(rx2, TarpitPolicy::for_testing());
+        handle2
+            .with_enclave(|v| {
+                let _ = v.create(b"worker-pass-2", None, false)?;
+                Ok(())
+            })
+            .expect("create inside worker 2");
+        assert!(kill2.terminate());
+        assert!(kill2.is_terminated());
+        assert!(!handle2.is_alive());
+        assert_eq!(
+            handle2.with_enclave(|v| Ok(v.is_unlocked())),
+            Err(VaultError::Terminated)
+        );
+        drop(tx2);
+        handle2.join();
     }
 }

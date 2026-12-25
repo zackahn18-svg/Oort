@@ -88,11 +88,15 @@ pub enum TextKey {
     IntroSkipHint,
     TamperModalTitle,
     TamperModalBody,
+    TamperModalBodyUnconfirmed,
     TamperKeepLockedButton,
     TamperArmWipeCheck,
     TamperConfirmWipeButton,
     TamperLockedBanner,
+    TamperLockedBannerUnconfirmed,
     TamperWipedBanner,
+    VerificationCodeLabel,
+    SafetyNumberLabel,
 }
 
 /// Returns the static localized string for `lang` and `key`.
@@ -247,13 +251,23 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Zh, TextKey::TamperModalTitle) => "完整性警报 — 保险库已锁定",
 
         (Language::En, TextKey::TamperModalBody) => {
-            "Keys were wiped from RAM and all network routes are frozen. Oort never deletes your files without your permission."
+            "The vault worker was stopped, keys were wiped from RAM, and all network routes are frozen. Oort never deletes your files without your permission."
         }
         (Language::Es, TextKey::TamperModalBody) => {
-            "Las claves en RAM se borraron y las rutas de red están congeladas. Oort nunca borra tus archivos sin tu permiso."
+            "El proceso de la bóveda se detuvo, las claves en RAM se borraron y las rutas de red están congeladas. Oort nunca borra tus archivos sin tu permiso."
         }
         (Language::Zh, TextKey::TamperModalBody) => {
-            "内存密钥已清零且网络通道已冻结。未经您的明确许可，Oort 绝不会删除任何本地文件。"
+            "保险库进程已停止，内存密钥已清零且网络通道已冻结。未经您的明确许可，Oort 绝不会删除任何本地文件。"
+        }
+
+        (Language::En, TextKey::TamperModalBodyUnconfirmed) => {
+            "Warning: Bus 1 did not confirm stopping the vault or wiping RAM keys. Network routes are frozen—close Oort immediately. Oort never deletes your files without your permission."
+        }
+        (Language::Es, TextKey::TamperModalBodyUnconfirmed) => {
+            "Advertencia: el bus 1 no confirmó detener la bóveda ni borrar las claves en RAM. La red está congelada; cierra Oort de inmediato. Oort nunca borra tus archivos sin tu permiso."
+        }
+        (Language::Zh, TextKey::TamperModalBodyUnconfirmed) => {
+            "警告：Bus 1 未确认已停止保险库或清零内存密钥。网络通道已冻结，请立即关闭 Oort。未经许可，Oort 绝不会删除任何文件。"
         }
 
         (Language::En, TextKey::TamperKeepLockedButton) => "Keep Encrypted Files (Stay Locked)",
@@ -277,24 +291,40 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Zh, TextKey::TamperConfirmWipeButton) => "确认紧急擦除",
 
         (Language::En, TextKey::TamperLockedBanner) => {
-            "Vault keys zeroed in RAM & transport frozen — local encrypted files preserved."
+            "Vault stopped, keys zeroed in RAM & transport frozen — local encrypted files preserved."
         }
         (Language::Es, TextKey::TamperLockedBanner) => {
-            "Claves en RAM borradas y red congelada — archivos locales conservados."
+            "Bóveda detenida, claves en RAM borradas y red congelada — archivos locales conservados."
         }
         (Language::Zh, TextKey::TamperLockedBanner) => {
-            "内存密钥已清零，网络已冻结 — 本地加密文件完好保留。"
+            "保险库已停止，内存密钥已清零，网络已冻结 — 本地加密文件完好保留。"
+        }
+
+        (Language::En, TextKey::TamperLockedBannerUnconfirmed) => {
+            "Transport frozen — RAM key wipe was NOT confirmed; close Oort immediately. Files preserved."
+        }
+        (Language::Es, TextKey::TamperLockedBannerUnconfirmed) => {
+            "Red congelada — NO se confirmó el borrado de claves en RAM; cierra Oort de inmediato. Archivos conservados."
+        }
+        (Language::Zh, TextKey::TamperLockedBannerUnconfirmed) => {
+            "网络已冻结 — 未确认内存密钥已清零；请立即关闭 Oort。本地文件已保留。"
         }
 
         (Language::En, TextKey::TamperWipedBanner) => {
-            "Owner-confirmed emergency wipe completed — RAM keys zeroed & transport frozen."
+            "Owner-confirmed emergency wipe completed — transport frozen."
         }
         (Language::Es, TextKey::TamperWipedBanner) => {
-            "Borrado de emergencia confirmado completado — claves en RAM borradas y red congelada."
+            "Borrado de emergencia confirmado completado — red congelada."
         }
-        (Language::Zh, TextKey::TamperWipedBanner) => {
-            "已完成所有者确认的紧急擦除 — 内存密钥已清零且网络已冻结。"
-        }
+        (Language::Zh, TextKey::TamperWipedBanner) => "已完成所有者确认的紧急擦除 — 网络已冻结。",
+
+        (Language::En, TextKey::VerificationCodeLabel) => "Verification Emoji Code (96-bit)",
+        (Language::Es, TextKey::VerificationCodeLabel) => "Código de verificación (96 bits)",
+        (Language::Zh, TextKey::VerificationCodeLabel) => "表情校验码（96 位）",
+
+        (Language::En, TextKey::SafetyNumberLabel) => "Safety Number (60 digits)",
+        (Language::Es, TextKey::SafetyNumberLabel) => "Número de seguridad (60 dígitos)",
+        (Language::Zh, TextKey::SafetyNumberLabel) => "安全号码（60 位数字）",
     }
 }
 
@@ -345,11 +375,15 @@ mod tests {
             TextKey::IntroSkipHint,
             TextKey::TamperModalTitle,
             TextKey::TamperModalBody,
+            TextKey::TamperModalBodyUnconfirmed,
             TextKey::TamperKeepLockedButton,
             TextKey::TamperArmWipeCheck,
             TextKey::TamperConfirmWipeButton,
             TextKey::TamperLockedBanner,
+            TextKey::TamperLockedBannerUnconfirmed,
             TextKey::TamperWipedBanner,
+            TextKey::VerificationCodeLabel,
+            TextKey::SafetyNumberLabel,
         ];
 
         for lang in Language::ALL {

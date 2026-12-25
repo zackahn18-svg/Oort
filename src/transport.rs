@@ -10,13 +10,14 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 const DEFAULT_TOR_SOCKS: &str = "127.0.0.1:9050";
 const DEFAULT_VIRTUAL_PORT: u16 = 7650;
@@ -134,6 +135,12 @@ pub enum RouteKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InboundOutcome {
     Accepted {
+        peer_destination: Option<String>,
+        msg_id: [u8; MSG_ID_LEN],
+    },
+    /// Bus 4 (`sync.rs`) rejected the frame (unauthorized peer, replay window, bad ID,
+    /// or storage failure). Bus 3 closed the stream without sending `WireFrame::Ack`.
+    RejectedBySync {
         peer_destination: Option<String>,
         msg_id: [u8; MSG_ID_LEN],
     },
@@ -971,18 +978,110 @@ impl TransportDriver for Socks5OverlayDriver {
     }
 }
 
+/// Tracks in-flight inbound streams awaiting `Bus3Message::InboundDecision` from Bus 4
+/// (`sync.rs`) so `WireFrame::Ack` is written strictly after validation and Bus 2 storage.
+#[derive(Clone)]
+pub struct InboundAckRegistry {
+    next_id: Arc<AtomicU64>,
+    pending: Arc<Mutex<HashMap<u64, ([u8; MSG_ID_LEN], oneshot::Sender<bool>)>>>,
+}
+
+impl Default for InboundAckRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InboundAckRegistry {
+    pub fn new() -> Self {
+        Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Registers a non-zero receipt token for `msg_id` and returns a receiver plus an RAII
+    /// guard that cleans up the entry if the inbound stream drops or times out.
+    pub fn register(
+        &self,
+        msg_id: [u8; MSG_ID_LEN],
+    ) -> (u64, oneshot::Receiver<bool>, InboundReceiptGuard) {
+        let mut receipt_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if receipt_id == 0 {
+            receipt_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        }
+        let (tx, rx) = oneshot::channel();
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(receipt_id, (msg_id, tx));
+        (
+            receipt_id,
+            rx,
+            InboundReceiptGuard {
+                receipt_id,
+                pending: Arc::clone(&self.pending),
+            },
+        )
+    }
+
+    /// Delivers Bus 4's acceptance decision for `(receipt_id, msg_id)`.
+    /// If `msg_id` does not match the registered frame ID, forces `false` (fail closed).
+    pub fn resolve(&self, receipt_id: u64, msg_id: [u8; MSG_ID_LEN], accepted: bool) -> bool {
+        let entry = {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&receipt_id)
+        };
+        let Some((expected_id, tx)) = entry else {
+            return false;
+        };
+        let verdict = accepted && expected_id == msg_id;
+        tx.send(verdict).is_ok()
+    }
+
+    /// Rejects and clears all pending inbound receipts (called when transport freezes).
+    pub fn reject_all(&self) {
+        let entries: Vec<_> = {
+            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().collect()
+        };
+        for (_, (_, tx)) in entries {
+            let _ = tx.send(false);
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+/// Removes an unresolved receipt entry from `InboundAckRegistry` when dropped.
+pub struct InboundReceiptGuard {
+    receipt_id: u64,
+    pending: Arc<Mutex<HashMap<u64, ([u8; MSG_ID_LEN], oneshot::Sender<bool>)>>>,
+}
+
+impl Drop for InboundReceiptGuard {
+    fn drop(&mut self) {
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(&self.receipt_id);
+    }
+}
+
 /// Processes a single inbound peer stream:
 /// - Enforces per-peer and global rate limits (`InboundRateLimiter`).
 /// - Diverts rate-limited or malformed/oversized streams into `DripTarpit`
 ///   (capped at `MAX_CONCURRENT_TARPITS`).
-/// - Writes an immediate `WireFrame::Ack` back to valid `WireFrame::Data` senders
-///   and forwards all transport events exclusively to Bus 4 (`sync.rs`).
+/// - Forwards valid `WireFrame::Data` frames to Bus 4 (`sync.rs`) and waits for
+///   `Bus3Message::InboundDecision` via `ack_registry` before writing `WireFrame::Ack`.
+///   Rejected frames close the stream without an ACK so senders never see a false `Delivered`.
+#[allow(clippy::too_many_arguments)]
 pub async fn process_inbound_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     peer_destination: Option<String>,
     rate_allowed: bool,
     tarpit: &DripTarpit,
     header_timeout: Duration,
+    ack_timeout: Duration,
+    ack_registry: &InboundAckRegistry,
     bus4_tx: &mpsc::Sender<Bus4Message>,
 ) -> Result<InboundOutcome, TransportError> {
     if !rate_allowed {
@@ -1006,15 +1105,31 @@ pub async fn process_inbound_peer_stream<S: AsyncRead + AsyncWrite + Unpin>(
 
     match frame {
         WireFrame::Data { msg_id, ciphertext } => {
+            let (receipt_id, decision_rx, _receipt_guard) = ack_registry.register(msg_id);
             emit_bus4(
                 bus4_tx,
                 TransportEvent::InboundCiphertext {
+                    receipt_id,
                     peer_destination: peer_destination.clone(),
                     msg_id,
                     ciphertext,
                 },
             )
             .await?;
+
+            // Wait strictly for Bus 4 (`sync.rs`) to validate and store the frame before ACKing.
+            let accepted = match tokio::time::timeout(ack_timeout, decision_rx).await {
+                Ok(Ok(verdict)) => verdict,
+                Ok(Err(_)) => false,
+                Err(_) => return Err(TransportError::AckTimeout),
+            };
+            if !accepted {
+                let _ = stream.shutdown().await;
+                return Ok(InboundOutcome::RejectedBySync {
+                    peer_destination,
+                    msg_id,
+                });
+            }
 
             let ack = encode_wire_frame(&WireFrame::Ack { msg_id })?;
             tokio::time::timeout(header_timeout, async {
@@ -1083,6 +1198,7 @@ pub struct TransportRouter {
     stream_connect_timeout: Duration,
     tarpit: DripTarpit,
     limiter: InboundRateLimiter,
+    ack_registry: InboundAckRegistry,
 }
 
 impl TransportRouter {
@@ -1105,6 +1221,7 @@ impl TransportRouter {
             stream_connect_timeout: Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS),
             tarpit: DripTarpit::default(),
             limiter: InboundRateLimiter::default(),
+            ack_registry: InboundAckRegistry::new(),
         })
     }
 
@@ -1161,10 +1278,16 @@ impl TransportRouter {
         self.stream_connect_timeout = timeout;
     }
 
-    /// Freezes all network egress/ingress immediately and drops any live SAMv3 session.
+    pub fn ack_registry(&self) -> &InboundAckRegistry {
+        &self.ack_registry
+    }
+
+    /// Freezes all network egress/ingress immediately, rejects pending inbound ACKs,
+    /// and drops any live SAMv3 session.
     pub fn freeze(&mut self) {
         self.frozen = true;
         self.control_session = None;
+        self.ack_registry.reject_all();
     }
 
     /// Starts the persistent SAMv3 control session using Bus 1's dedicated transport
@@ -1213,6 +1336,8 @@ impl TransportRouter {
             allowed,
             &self.tarpit,
             self.header_timeout,
+            self.ack_timeout,
+            &self.ack_registry,
             &self.bus4_tx,
         )
         .await
@@ -1325,6 +1450,14 @@ impl TransportRouter {
                 Ok(())
             }
             Bus3Message::QueueOutbound(packet) => self.dispatch_packet(&packet).await,
+            Bus3Message::InboundDecision {
+                receipt_id,
+                msg_id,
+                accepted,
+            } => {
+                let _ = self.ack_registry.resolve(receipt_id, msg_id, accepted);
+                Ok(())
+            }
             Bus3Message::Shutdown => {
                 self.freeze();
                 self.shutdown = true;
@@ -2036,16 +2169,47 @@ mod tests {
 
         let (bus4_tx, mut bus4_rx) = mpsc::channel(8);
         let tarpit = DripTarpit::new(Duration::from_millis(1), 3, 1);
-        let outcome = process_inbound_peer_stream(
-            &mut stream,
-            Some(peer_dest.clone()),
-            true,
-            &tarpit,
-            Duration::from_secs(2),
-            &bus4_tx,
-        )
-        .await
-        .expect("process valid inbound");
+        let ack_registry = InboundAckRegistry::new();
+        let bus4_tx_task = bus4_tx.clone();
+        let tarpit_task = tarpit.clone();
+        let reg_task = ack_registry.clone();
+        let peer_dest_task = peer_dest.clone();
+
+        let accept_task = tokio::spawn(async move {
+            process_inbound_peer_stream(
+                &mut stream,
+                Some(peer_dest_task),
+                true,
+                &tarpit_task,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                &reg_task,
+                &bus4_tx_task,
+            )
+            .await
+        });
+
+        // Bus 4 receives InboundCiphertext with a non-zero receipt_id before any ACK is written.
+        let (receipt_id, peer_got, msg_got, ct_got) =
+            match bus4_rx.recv().await.expect("bus4 event") {
+                Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                    receipt_id,
+                    peer_destination,
+                    msg_id,
+                    ciphertext,
+                }) => (receipt_id, peer_destination, msg_id, ciphertext),
+                other => panic!("unexpected bus4 event: {other:?}"),
+            };
+        assert_ne!(receipt_id, 0);
+        assert_eq!(peer_got, Some(TEST_PEER_B32.to_owned()));
+        assert_eq!(msg_got, inbound_id);
+        assert_eq!(ct_got, vec![9, 8, 7]);
+        assert!(ack_registry.resolve(receipt_id, msg_got, true));
+
+        let outcome = accept_task
+            .await
+            .expect("join accept task")
+            .expect("process valid inbound");
 
         assert_eq!(
             outcome,
@@ -2057,14 +2221,6 @@ mod tests {
         assert_eq!(
             sam_mock.await.expect("join mock"),
             WireFrame::Ack { msg_id: inbound_id }
-        );
-        assert_eq!(
-            bus4_rx.try_recv().ok(),
-            Some(Bus4Message::Transport(TransportEvent::InboundCiphertext {
-                peer_destination: Some(TEST_PEER_B32.to_owned()),
-                msg_id: inbound_id,
-                ciphertext: vec![9, 8, 7],
-            }))
         );
 
         // Malformed magic triggers drip tarpit.
@@ -2079,6 +2235,8 @@ mod tests {
             true,
             &tarpit,
             Duration::from_secs(1),
+            Duration::from_secs(1),
+            &ack_registry,
             &bus4_tx,
         )
         .await
@@ -2100,6 +2258,8 @@ mod tests {
             false,
             &capped_tarpit,
             Duration::from_secs(1),
+            Duration::from_secs(1),
+            &ack_registry,
             &bus4_tx,
         )
         .await
@@ -2214,12 +2374,15 @@ mod tests {
         client.write_all(&raw).await.expect("write empty frame");
         let (bus4_tx, mut bus4_rx) = mpsc::channel(4);
         let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let ack_registry = InboundAckRegistry::new();
         let outcome = process_inbound_peer_stream(
             &mut server,
             Some("empty.b32.i2p".to_owned()),
             true,
             &tarpit,
             Duration::from_secs(1),
+            Duration::from_secs(1),
+            &ack_registry,
             &bus4_tx,
         )
         .await
@@ -2244,16 +2407,20 @@ mod tests {
         drop(bus4_rx);
 
         let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let ack_registry = InboundAckRegistry::new();
         let res = process_inbound_peer_stream(
             &mut server,
             Some("peer.b32.i2p".to_owned()),
             true,
             &tarpit,
             Duration::from_secs(1),
+            Duration::from_secs(1),
+            &ack_registry,
             &bus4_tx,
         )
         .await;
         assert_eq!(res, Err(TransportError::Bus4Disconnected));
+        assert_eq!(ack_registry.pending_count(), 0);
         drop(server);
 
         let mut ack_buf = Vec::new();
@@ -2520,24 +2687,8 @@ mod tests {
         assert_eq!(peer_dest, TEST_PEER_B32);
 
         let (bus4_tx, mut bus4_rx) = mpsc::channel(8);
-        let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
-        let _ = process_inbound_peer_stream(
-            &mut stream,
-            Some(peer_dest),
-            true,
-            &tarpit,
-            Duration::from_secs(2),
-            &bus4_tx,
-        )
-        .await
-        .expect("process inbound");
-        assert_eq!(
-            sam_mock.await.expect("join mock"),
-            WireFrame::Ack { msg_id }
-        );
-
         let (bus2_tx, mut bus2_rx) = mpsc::channel(8);
-        let (bus3_tx, _bus3_rx) = mpsc::channel(8);
+        let (bus3_tx, mut bus3_rx) = mpsc::channel(8);
         let mut sync = SyncEngine::new(bus2_tx, bus3_tx);
         sync.set_clock_secs(1_700_000_010);
         sync.set_conversation_peers(
@@ -2550,10 +2701,56 @@ mod tests {
             }],
         );
 
-        let inbound_bus4 = bus4_rx.try_recv().expect("bus4 event");
+        let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let ack_registry = InboundAckRegistry::new();
+        let reg_task = ack_registry.clone();
+        let accept_task = tokio::spawn(async move {
+            process_inbound_peer_stream(
+                &mut stream,
+                Some(peer_dest),
+                true,
+                &tarpit,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                &reg_task,
+                &bus4_tx,
+            )
+            .await
+        });
+
+        let inbound_bus4 = bus4_rx.recv().await.expect("bus4 event");
         sync.handle_bus_message(inbound_bus4)
             .await
             .expect("sync accepts real I2P sender mapped to b32");
+
+        // Route Bus 4's InboundDecision back into Bus 3's receipt registry.
+        match bus3_rx.recv().await.expect("bus3 decision") {
+            Bus3Message::InboundDecision {
+                receipt_id,
+                msg_id: got_id,
+                accepted,
+            } => {
+                assert!(accepted);
+                assert!(ack_registry.resolve(receipt_id, got_id, accepted));
+            }
+            other => panic!("expected InboundDecision, got {other:?}"),
+        }
+
+        let outcome = accept_task
+            .await
+            .expect("join accept task")
+            .expect("process inbound");
+        assert_eq!(
+            outcome,
+            InboundOutcome::Accepted {
+                peer_destination: Some(TEST_PEER_B32.to_owned()),
+                msg_id,
+            }
+        );
+        assert_eq!(
+            sam_mock.await.expect("join mock"),
+            WireFrame::Ack { msg_id }
+        );
 
         match bus2_rx.try_recv().expect("bus2 StoreMessage") {
             Bus2Message::StoreMessage(record) => {
@@ -2570,6 +2767,7 @@ mod tests {
             i2p_destination_to_b32(&encode_test_i2p_base64(&test_min_dest_bytes())).expect("b32");
         let rejected = sync
             .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 0,
                 peer_destination: Some(unreg_b32),
                 msg_id,
                 ciphertext: wire_payload,
@@ -2599,5 +2797,92 @@ mod tests {
         let bad_res = driver.sam_stream_accept_on(server).await;
         bad_mock.await.unwrap();
         assert!(matches!(bad_res, Err(TransportError::SamProtocolError(_))));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_inbound_stream_closes_without_ack_when_sync_rejects() {
+        use crate::sync::{SyncEngine, SyncError, SyncWirePacket, compute_message_id};
+
+        let timestamp = 1_700_000_000i64;
+        let nonce = [0x66u8; 12];
+        let ciphertext = vec![0xDE, 0xAD, 0xBE, 0xEF];
+        let wire_payload = SyncWirePacket::EncryptedMessage {
+            conversation_id: "dm-private".to_owned(),
+            timestamp,
+            nonce,
+            ciphertext: ciphertext.clone(),
+        }
+        .encode()
+        .expect("encode sync packet");
+        let msg_id = compute_message_id("dm-private", timestamp, &nonce, &ciphertext);
+
+        let (mut sender_sock, mut receiver_sock) = tokio::io::duplex(512);
+        let frame = encode_wire_frame(&WireFrame::Data {
+            msg_id,
+            ciphertext: wire_payload,
+        })
+        .expect("encode wire frame");
+        sender_sock.write_all(&frame).await.expect("send frame");
+        sender_sock.flush().await.expect("flush frame");
+
+        let (bus4_tx, mut bus4_rx) = mpsc::channel(8);
+        let (bus2_tx, mut bus2_rx) = mpsc::channel(8);
+        let (bus3_tx, mut bus3_rx) = mpsc::channel(8);
+        let mut sync = SyncEngine::new(bus2_tx, bus3_tx);
+        sync.set_clock_secs(1_700_000_010);
+
+        let tarpit = DripTarpit::new(Duration::from_millis(1), 2, 1);
+        let ack_registry = InboundAckRegistry::new();
+        let reg_task = ack_registry.clone();
+        let recv_task = tokio::spawn(async move {
+            process_inbound_peer_stream(
+                &mut receiver_sock,
+                Some(TEST_MIN_B32.to_owned()),
+                true,
+                &tarpit,
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                &reg_task,
+                &bus4_tx,
+            )
+            .await
+        });
+
+        let evt = bus4_rx.recv().await.expect("bus4 event");
+        let sync_res = sync.handle_bus_message(evt).await;
+        assert_eq!(sync_res, Err(SyncError::UnauthorizedPeer));
+        assert!(bus2_rx.try_recv().is_err());
+
+        match bus3_rx.recv().await.expect("bus3 decision") {
+            Bus3Message::InboundDecision {
+                receipt_id,
+                msg_id: got_id,
+                accepted,
+            } => {
+                assert!(!accepted);
+                assert!(ack_registry.resolve(receipt_id, got_id, accepted));
+            }
+            other => panic!("expected InboundDecision, got {other:?}"),
+        }
+
+        let outcome = recv_task
+            .await
+            .expect("join recv task")
+            .expect("rejected cleanly");
+        assert_eq!(
+            outcome,
+            InboundOutcome::RejectedBySync {
+                peer_destination: Some(TEST_MIN_B32.to_owned()),
+                msg_id,
+            }
+        );
+
+        // Sender must observe EOF with zero ACK bytes written.
+        let mut reply = Vec::new();
+        sender_sock.read_to_end(&mut reply).await.expect("read eof");
+        assert!(
+            reply.is_empty(),
+            "must never ACK a message rejected by sync.rs"
+        );
     }
 }

@@ -54,23 +54,115 @@ const FINGERPRINT_EMOJIS: [&str; 64] = [
     "🐞", "🐌", "🦊", "🐺", "🦌", "🐻", "🦦", "🦫", "🦔", "🐇", "🪶", "🧭", "⛺", "🛶", "⚓", "🔮",
 ];
 
-/// Derives a deterministic 4-emoji verification fingerprint from an Ed25519 public key
-/// using BLAKE3 (`SPEC.md` Section 5).
-pub fn emoji_fingerprint(ed25519_public: &[u8; 32]) -> [&'static str; 4] {
-    let digest = blake3::hash(ed25519_public);
-    let b = digest.as_bytes();
-    [
-        FINGERPRINT_EMOJIS[(b[0] & 0x3F) as usize],
-        FINGERPRINT_EMOJIS[(b[1] & 0x3F) as usize],
-        FINGERPRINT_EMOJIS[(b[2] & 0x3F) as usize],
-        FINGERPRINT_EMOJIS[(b[3] & 0x3F) as usize],
-    ]
+/// Number of emojis in a visual key verification fingerprint (16 × 6 bits = 96 bits).
+pub const EMOJI_FINGERPRINT_LEN: usize = 16;
+/// Number of 5-digit groups in a numeric safety number (12 × 5 = 60 digits, ~199 bits).
+pub const SAFETY_NUMBER_GROUPS: usize = 12;
+
+const EMOJI_FINGERPRINT_CONTEXT: &str = "oort.sync.fingerprint.emoji.v2";
+const PAIRWISE_EMOJI_CONTEXT: &str = "oort.sync.fingerprint.pairwiseemoji.v2";
+const SAFETY_NUMBER_CONTEXT: &str = "oort.sync.safetynumber.v2";
+const PAIRWISE_SAFETY_CONTEXT: &str = "oort.sync.pairwisesafety.v2";
+
+/// Derives a deterministic 16-emoji (96-bit) verification fingerprint from an Ed25519
+/// public key using domain-separated BLAKE3 KDF (`64^16 ≈ 7.9 × 10^28` combinations).
+pub fn emoji_fingerprint(ed25519_public: &[u8; 32]) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
+    let digest = blake3::derive_key(EMOJI_FINGERPRINT_CONTEXT, ed25519_public);
+    map_digest_to_emojis(&digest)
 }
 
-/// Formats the 4-emoji BLAKE3 verification fingerprint as a compact display string.
+/// Derives a symmetric 16-emoji (96-bit) verification fingerprint shared by two peers.
+/// Order-independent: `pairwise_emoji_fingerprint(a, b) == pairwise_emoji_fingerprint(b, a)`.
+pub fn pairwise_emoji_fingerprint(
+    first_ed25519: &[u8; 32],
+    second_ed25519: &[u8; 32],
+) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
+    let (lo, hi) = sorted_key_pair(first_ed25519, second_ed25519);
+    let mut hasher = blake3::Hasher::new_derive_key(PAIRWISE_EMOJI_CONTEXT);
+    hasher.update(lo);
+    hasher.update(hi);
+    map_digest_to_emojis(hasher.finalize().as_bytes())
+}
+
+/// Formats a 16-emoji BLAKE3 verification fingerprint as 4 readable groups of 4 emojis.
 pub fn emoji_fingerprint_string(ed25519_public: &[u8; 32]) -> String {
-    let picks = emoji_fingerprint(ed25519_public);
-    format!("{} {} {} {}", picks[0], picks[1], picks[2], picks[3])
+    format_emoji_groups(&emoji_fingerprint(ed25519_public))
+}
+
+/// Formats a symmetric pairwise 16-emoji verification fingerprint as 4 groups of 4 emojis.
+pub fn pairwise_emoji_fingerprint_string(
+    first_ed25519: &[u8; 32],
+    second_ed25519: &[u8; 32],
+) -> String {
+    format_emoji_groups(&pairwise_emoji_fingerprint(first_ed25519, second_ed25519))
+}
+
+/// Derives a 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number for a single key.
+pub fn safety_number(ed25519_public: &[u8; 32]) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key(SAFETY_NUMBER_CONTEXT);
+    hasher.update(ed25519_public);
+    let mut raw = [0u8; SAFETY_NUMBER_GROUPS * 8];
+    hasher.finalize_xof().fill(&mut raw);
+    format_safety_number_groups(&raw)
+}
+
+/// Derives a symmetric 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number
+/// shared by two peers. Order-independent: `(a, b)` and `(b, a)` produce identical codes.
+pub fn pairwise_safety_number(first_ed25519: &[u8; 32], second_ed25519: &[u8; 32]) -> String {
+    let (lo, hi) = sorted_key_pair(first_ed25519, second_ed25519);
+    let mut hasher = blake3::Hasher::new_derive_key(PAIRWISE_SAFETY_CONTEXT);
+    hasher.update(lo);
+    hasher.update(hi);
+    let mut raw = [0u8; SAFETY_NUMBER_GROUPS * 8];
+    hasher.finalize_xof().fill(&mut raw);
+    format_safety_number_groups(&raw)
+}
+
+fn sorted_key_pair<'a>(a: &'a [u8; 32], b: &'a [u8; 32]) -> (&'a [u8; 32], &'a [u8; 32]) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+fn map_digest_to_emojis(digest: &[u8; 32]) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
+    let mut picks = [""; EMOJI_FINGERPRINT_LEN];
+    for (slot, &byte) in picks
+        .iter_mut()
+        .zip(digest.iter().take(EMOJI_FINGERPRINT_LEN))
+    {
+        // 256 is an exact multiple of 64, so masking the low 6 bits has zero modulo bias.
+        *slot = FINGERPRINT_EMOJIS[(byte & 0x3F) as usize];
+    }
+    picks
+}
+
+fn format_emoji_groups(picks: &[&'static str; EMOJI_FINGERPRINT_LEN]) -> String {
+    let mut out = String::new();
+    for (i, group) in picks.chunks_exact(4).enumerate() {
+        if i > 0 {
+            out.push_str("  ");
+        }
+        out.push_str(group[0]);
+        out.push(' ');
+        out.push_str(group[1]);
+        out.push(' ');
+        out.push_str(group[2]);
+        out.push(' ');
+        out.push_str(group[3]);
+    }
+    out
+}
+
+fn format_safety_number_groups(raw: &[u8; SAFETY_NUMBER_GROUPS * 8]) -> String {
+    let mut out = String::with_capacity(SAFETY_NUMBER_GROUPS * 6);
+    for (i, chunk) in raw.chunks_exact(8).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let val = u64::from_be_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) % 100_000;
+        out.push_str(&format!("{val:05}"));
+    }
+    out
 }
 
 /// Generates a fresh 128-bit random serverless group conversation ID (`grp<32-hex>`).
@@ -147,8 +239,12 @@ impl FriendInvite {
         Ok(normalized)
     }
 
-    pub fn emoji_fingerprint(&self) -> [&'static str; 4] {
+    pub fn emoji_fingerprint(&self) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
         emoji_fingerprint(&self.ed25519_public)
+    }
+
+    pub fn safety_number(&self) -> String {
+        safety_number(&self.ed25519_public)
     }
 
     /// Canonical byte transcript covered by `self.signature`.
@@ -1136,12 +1232,26 @@ impl SyncEngine {
                 Ok(())
             }
             TransportEvent::InboundCiphertext {
+                receipt_id,
                 peer_destination,
                 msg_id,
                 ciphertext,
             } => {
-                self.handle_inbound_wire_packet(peer_destination, msg_id, &ciphertext)
-                    .await
+                let result = self
+                    .handle_inbound_wire_packet(peer_destination, msg_id, &ciphertext)
+                    .await;
+                if receipt_id != 0 {
+                    // Report acceptance strictly after validation and Bus 2 persistence so Bus 3
+                    // never writes `WireFrame::Ack` for a rejected message.
+                    let _ = self
+                        .send_bus3(Bus3Message::InboundDecision {
+                            receipt_id,
+                            msg_id,
+                            accepted: result.is_ok(),
+                        })
+                        .await;
+                }
+                result
             }
         }
     }
@@ -1209,11 +1319,11 @@ impl SyncEngine {
                 digests,
             } => {
                 let Some(peer_dest) = peer_destination else {
-                    return Ok(());
+                    return Err(SyncError::UnauthorizedPeer);
                 };
                 let Some(route_override) = self.authorized_peer_route(&conversation_id, &peer_dest)
                 else {
-                    return Ok(());
+                    return Err(SyncError::UnauthorizedPeer);
                 };
 
                 let local_vec: Vec<[u8; 32]> = self
@@ -1260,11 +1370,11 @@ impl SyncEngine {
                 missing,
             } => {
                 let Some(peer_dest) = peer_destination else {
-                    return Ok(());
+                    return Err(SyncError::UnauthorizedPeer);
                 };
                 let Some(route_override) = self.authorized_peer_route(&conversation_id, &peer_dest)
                 else {
-                    return Ok(());
+                    return Err(SyncError::UnauthorizedPeer);
                 };
 
                 for requested_id in missing {
@@ -1850,7 +1960,19 @@ mod tests {
         assert!(uri.starts_with("oort://invite/v1/friendnode.b32.i2p/"));
         let parsed = FriendInvite::from_uri(&uri).expect("parse signed invite");
         assert_eq!(parsed, invite);
-        assert_eq!(parsed.emoji_fingerprint().len(), 4);
+        assert_eq!(parsed.emoji_fingerprint().len(), EMOJI_FINGERPRINT_LEN);
+        assert_eq!(
+            parsed.safety_number().split(' ').count(),
+            SAFETY_NUMBER_GROUPS
+        );
+        assert_eq!(
+            parsed
+                .safety_number()
+                .chars()
+                .filter(|c| c.is_ascii_digit())
+                .count(),
+            60
+        );
 
         // Tampering with the nickname query invalidates the Ed25519 signature.
         let tampered_uri = uri.replace("Ada%20Lovelace", "Mallory");
@@ -2105,6 +2227,7 @@ mod tests {
         assert_eq!(
             engine
                 .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                    receipt_id: 0,
                     peer_destination: Some("ada.b32.i2p".to_owned()),
                     msg_id: future_id,
                     ciphertext: future_frame,
@@ -2127,6 +2250,7 @@ mod tests {
         assert_eq!(
             engine
                 .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                    receipt_id: 0,
                     peer_destination: Some("ada.b32.i2p".to_owned()),
                     msg_id: stale_id,
                     ciphertext: stale_frame,
@@ -2149,6 +2273,7 @@ mod tests {
 
         engine
             .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 0,
                 peer_destination: Some("ada.b32.i2p".to_owned()),
                 msg_id: valid_id,
                 ciphertext: valid_frame.clone(),
@@ -2180,6 +2305,7 @@ mod tests {
         // Duplicate delivery from Soren is dropped by BLAKE3 dedup cache without re-relaying.
         engine
             .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 0,
                 peer_destination: Some("soren.b32.i2p".to_owned()),
                 msg_id: valid_id,
                 ciphertext: valid_frame,
@@ -2238,6 +2364,7 @@ mod tests {
 
         engine
             .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 0,
                 peer_destination: Some("ada.b32.i2p".to_owned()),
                 msg_id: summary_id,
                 ciphertext: summary_bytes,
@@ -2292,6 +2419,7 @@ mod tests {
 
         let result = engine
             .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 0,
                 peer_destination: Some("stranger.b32.i2p".to_owned()),
                 msg_id,
                 ciphertext: frame,
@@ -2299,5 +2427,135 @@ mod tests {
             .await;
         assert_eq!(result, Err(SyncError::UnauthorizedPeer));
         assert!(bus2_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn inbound_decision_reports_false_on_reject_and_true_on_accept() {
+        let (bus2_tx, mut bus2_rx) = mpsc::channel(8);
+        let (bus3_tx, mut bus3_rx) = mpsc::channel(8);
+        let mut engine = SyncEngine::new(bus2_tx, bus3_tx);
+        let now = 1_700_000_200i64;
+        engine.set_clock_secs(now);
+
+        let (_ada_sk, ada_peer) = test_identity(0x21, "ada.b32.i2p");
+        engine.set_conversation_peers("grp-ack", vec![ada_peer]);
+
+        let nonce = [7u8; 12];
+        let ciphertext = vec![0xDE, 0xAD];
+        let msg_id = compute_message_id("grp-ack", now, &nonce, &ciphertext);
+        let frame = SyncWirePacket::EncryptedMessage {
+            conversation_id: "grp-ack".to_owned(),
+            timestamp: now,
+            nonce,
+            ciphertext,
+        }
+        .encode()
+        .expect("encode");
+
+        // 1. Unauthorized sender -> InboundDecision { accepted: false }.
+        let err = engine
+            .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 41,
+                peer_destination: Some("stranger.b32.i2p".to_owned()),
+                msg_id,
+                ciphertext: frame.clone(),
+            }))
+            .await;
+        assert_eq!(err, Err(SyncError::UnauthorizedPeer));
+        assert!(bus2_rx.try_recv().is_err());
+        assert!(matches!(
+            bus3_rx.try_recv().expect("reject decision"),
+            Bus3Message::InboundDecision {
+                receipt_id: 41,
+                msg_id: got_id,
+                accepted: false,
+            } if got_id == msg_id
+        ));
+
+        // 2. Authorized DigestSummary from stranger -> also rejected with accepted: false.
+        let summary_bytes = SyncWirePacket::DigestSummary {
+            conversation_id: "grp-ack".to_owned(),
+            digests: vec![],
+        }
+        .encode()
+        .expect("encode summary");
+        let sum_id = *blake3::hash(&summary_bytes).as_bytes();
+        assert_eq!(
+            engine
+                .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                    receipt_id: 42,
+                    peer_destination: Some("stranger.b32.i2p".to_owned()),
+                    msg_id: sum_id,
+                    ciphertext: summary_bytes,
+                }))
+                .await,
+            Err(SyncError::UnauthorizedPeer)
+        );
+        assert!(matches!(
+            bus3_rx.try_recv().expect("reject summary decision"),
+            Bus3Message::InboundDecision {
+                receipt_id: 42,
+                msg_id: got_id,
+                accepted: false,
+            } if got_id == sum_id
+        ));
+
+        // 3. Valid authorized message -> stored in Bus 2 and accepted: true.
+        engine
+            .handle_bus_message(Bus4Message::Transport(TransportEvent::InboundCiphertext {
+                receipt_id: 43,
+                peer_destination: Some("ada.b32.i2p".to_owned()),
+                msg_id,
+                ciphertext: frame,
+            }))
+            .await
+            .expect("accepted valid message");
+        assert!(matches!(
+            bus2_rx.try_recv().ok(),
+            Some(Bus2Message::StoreMessage(_))
+        ));
+        assert!(matches!(
+            bus3_rx.try_recv().expect("accept decision"),
+            Bus3Message::InboundDecision {
+                receipt_id: 43,
+                msg_id: got_id,
+                accepted: true,
+            } if got_id == msg_id
+        ));
+    }
+
+    #[test]
+    fn pairwise_emoji_and_safety_number_are_symmetric_and_distinct() {
+        let a = [0x11u8; 32];
+        let b = [0x22u8; 32];
+        let c = [0x33u8; 32];
+
+        assert_eq!(
+            pairwise_emoji_fingerprint(&a, &b),
+            pairwise_emoji_fingerprint(&b, &a)
+        );
+        assert_eq!(
+            pairwise_emoji_fingerprint_string(&a, &b),
+            pairwise_emoji_fingerprint_string(&b, &a)
+        );
+        assert_eq!(
+            pairwise_safety_number(&a, &b),
+            pairwise_safety_number(&b, &a)
+        );
+        assert_ne!(
+            pairwise_safety_number(&a, &b),
+            pairwise_safety_number(&a, &c)
+        );
+        assert_eq!(
+            pairwise_safety_number(&a, &b).split(' ').count(),
+            SAFETY_NUMBER_GROUPS
+        );
+        assert_eq!(
+            pairwise_safety_number(&a, &b)
+                .chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .count(),
+            60
+        );
     }
 }

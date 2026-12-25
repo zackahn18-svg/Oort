@@ -4,6 +4,7 @@ use crate::bus::{Bus0Message, Bus1Message, Bus2Message, Bus3Message, Bus5Message
 use crate::config::Config;
 use crate::db::LocalStore;
 use crate::fastops::securezero;
+use crate::vault::VaultKillSwitch;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -103,17 +104,20 @@ impl From<io::Error> for GuardError {
 /// Upholds Pillar 2 ("Your hardware is your hardware"):
 /// - Inspects strictly Oort's own process state (`DYLD_INSERT_LIBRARIES` / `LD_PRELOAD`,
 ///   own-process debugger flag, and own binary BLAKE3 hash).
-/// - On alert: immediately triggers RAM key zeroing on Bus 1, freezes network routing on
-///   Bus 3, and surfaces the urgent user-confirmed modal on Bus 5.
+/// - On alert: immediately stops and wipes the Bus 1 vault worker, freezes network routing
+///   on Bus 3, and surfaces the urgent user-confirmed modal on Bus 5 with an honest
+///   `keys_wiped` confirmation status.
 /// - Never deletes or modifies any file unless the human owner explicitly sends
 ///   `Bus0Message::OwnerDecision(TamperDecision::ConfirmEmergencyWipe)`.
 pub struct GuardSupervisor {
     binary_path: Option<PathBuf>,
     baseline_binary_hash: Option<[u8; 32]>,
     lockout_active: bool,
+    keys_wiped_confirmed: bool,
     findings: Vec<IntegrityFinding>,
     wipe_targets: Vec<PathBuf>,
     last_wipe_report: Option<WipeReport>,
+    vault_kill_switch: Option<VaultKillSwitch>,
     bus1_tx: mpsc::Sender<Bus1Message>,
     bus2_tx: mpsc::Sender<Bus2Message>,
     bus3_tx: mpsc::Sender<Bus3Message>,
@@ -138,14 +142,23 @@ impl GuardSupervisor {
             binary_path,
             baseline_binary_hash,
             lockout_active: false,
+            keys_wiped_confirmed: false,
             findings: Vec::new(),
             wipe_targets: default_local_wipe_targets(),
             last_wipe_report: None,
+            vault_kill_switch: None,
             bus1_tx,
             bus2_tx,
             bus3_tx,
             bus5_tx,
         }
+    }
+
+    /// Attaches an out-of-band kill switch to the live Bus 1 `VaultWorker` so lockout
+    /// deterministically wipes RAM keys and stops the vault even if `bus1_tx` is congested.
+    pub fn with_vault_kill_switch(mut self, kill_switch: VaultKillSwitch) -> Self {
+        self.vault_kill_switch = Some(kill_switch);
+        self
     }
 
     /// Overrides the executable path and baseline BLAKE3 digest (used for deterministic tests).
@@ -164,6 +177,10 @@ impl GuardSupervisor {
 
     pub fn is_lockout_active(&self) -> bool {
         self.lockout_active
+    }
+
+    pub fn keys_wiped_confirmed(&self) -> bool {
+        self.keys_wiped_confirmed
     }
 
     pub fn baseline_binary_hash(&self) -> Option<[u8; 32]> {
@@ -248,8 +265,21 @@ impl GuardSupervisor {
         None
     }
 
-    /// Immediately locks RAM keys on Bus 1, freezes transport on Bus 3, and displays
-    /// the human-confirmed emergency prompt on Bus 5. Never deletes files automatically.
+    fn terminate_vault_and_confirm(&mut self) -> bool {
+        let kill_confirmed = self
+            .vault_kill_switch
+            .as_ref()
+            .is_some_and(VaultKillSwitch::terminate);
+        let bus1_delivered = self.bus1_tx.try_send(Bus1Message::Shutdown).is_ok();
+        if kill_confirmed || bus1_delivered {
+            self.keys_wiped_confirmed = true;
+        }
+        self.keys_wiped_confirmed
+    }
+
+    /// Immediately stops/wipes the Bus 1 vault worker, freezes transport on Bus 3, and displays
+    /// the human-confirmed emergency prompt on Bus 5 with an honest `keys_wiped` status.
+    /// Never deletes files automatically.
     pub fn trigger_coordinated_lockout(&mut self, finding: IntegrityFinding) {
         let reason = finding.to_string();
         if !self.findings.contains(&finding) {
@@ -257,19 +287,18 @@ impl GuardSupervisor {
         }
         self.lockout_active = true;
 
-        // Non-blocking `try_send` ensures a congested bus never delays key zeroization.
-        let _ = self.bus1_tx.try_send(Bus1Message::ZeroizeKeys);
+        let keys_wiped = self.terminate_vault_and_confirm();
         let _ = self.bus3_tx.try_send(Bus3Message::FreezeTransport);
         let _ = self
             .bus5_tx
-            .try_send(Bus5Message::ShowTamperPrompt { reason });
+            .try_send(Bus5Message::ShowTamperPrompt { reason, keys_wiped });
     }
 
     fn apply_owner_decision(&mut self, decision: TamperDecision) -> Result<(), GuardError> {
         match decision {
             TamperDecision::KeepEncryptedFilesLocked => {
-                // Re-assert key zeroization and transport freeze; leave all files untouched.
-                let _ = self.bus1_tx.try_send(Bus1Message::ZeroizeKeys);
+                // Re-assert vault termination/wipe and transport freeze; leave all files untouched.
+                let _ = self.terminate_vault_and_confirm();
                 let _ = self.bus3_tx.try_send(Bus3Message::FreezeTransport);
                 Ok(())
             }
@@ -279,7 +308,7 @@ impl GuardSupervisor {
                 if !self.lockout_active {
                     return Ok(());
                 }
-                let _ = self.bus1_tx.try_send(Bus1Message::ZeroizeKeys);
+                let _ = self.terminate_vault_and_confirm();
                 let _ = self.bus3_tx.try_send(Bus3Message::FreezeTransport);
                 let _ = self.bus2_tx.try_send(Bus2Message::FlushAndClose);
 
@@ -499,10 +528,11 @@ mod tests {
         ));
         assert!(guard.is_lockout_active());
 
-        // Bus 1 zeroed keys, Bus 3 froze transport, Bus 5 received modal prompt.
+        // Bus 1 received Shutdown, Bus 3 froze transport, Bus 5 received confirmed modal prompt.
+        assert!(guard.keys_wiped_confirmed());
         assert!(matches!(
             bus1_rx.try_recv().ok(),
-            Some(Bus1Message::ZeroizeKeys)
+            Some(Bus1Message::Shutdown)
         ));
         assert!(matches!(
             bus3_rx.try_recv().ok(),
@@ -510,7 +540,10 @@ mod tests {
         ));
         assert!(matches!(
             bus5_rx.try_recv().ok(),
-            Some(Bus5Message::ShowTamperPrompt { .. })
+            Some(Bus5Message::ShowTamperPrompt {
+                keys_wiped: true,
+                ..
+            })
         ));
 
         // Pillar 2 guarantee: precious_db MUST still exist untouched before owner decision!
@@ -548,5 +581,73 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unconfirmed_wipe_reports_keys_wiped_false_when_bus1_is_closed() {
+        use crate::vault::{TarpitPolicy, VaultWorker};
+
+        let (bus1_tx, bus1_rx) = mpsc::channel(1);
+        let (bus2_tx, _bus2_rx) = mpsc::channel(4);
+        let (bus3_tx, mut bus3_rx) = mpsc::channel(4);
+        let (bus5_tx, mut bus5_rx) = mpsc::channel(4);
+        // Simulate nobody listening on Bus 1 and no in-process kill switch.
+        drop(bus1_rx);
+
+        let mut guard = GuardSupervisor::new(bus1_tx, bus2_tx, bus3_tx, bus5_tx);
+        guard
+            .handle_bus_message_now(Bus0Message::IntegrityAlert {
+                detail: "test".to_owned(),
+            })
+            .expect("alert handled");
+        assert!(!guard.keys_wiped_confirmed());
+        assert!(matches!(
+            bus3_rx.try_recv().ok(),
+            Some(Bus3Message::FreezeTransport)
+        ));
+        assert!(matches!(
+            bus5_rx.try_recv().ok(),
+            Some(Bus5Message::ShowTamperPrompt {
+                keys_wiped: false,
+                ..
+            })
+        ));
+
+        // With an attached VaultKillSwitch, even a full/congested Bus 1 channel wipes RAM keys.
+        let (full_tx, full_rx) = mpsc::channel(1);
+        let (mut handle, kill) = VaultWorker::spawn(
+            full_rx,
+            TarpitPolicy {
+                base_memory_kib: 1_024,
+                max_memory_kib: 4_096,
+                base_iterations: 1,
+                max_extra_iterations: 2,
+                parallelism: 1,
+            },
+        );
+        // Pre-fill channel capacity so `try_send` returns Full if worker hasn't drained it yet.
+        let _ = full_tx.try_send(Bus1Message::StatusRequest);
+        let (b2_tx, _b2_rx) = mpsc::channel(4);
+        let (b3_tx, _b3_rx) = mpsc::channel(4);
+        let (b5_tx, mut b5_rx) = mpsc::channel(4);
+        let mut guard_with_kill =
+            GuardSupervisor::new(full_tx.clone(), b2_tx, b3_tx, b5_tx).with_vault_kill_switch(kill);
+        guard_with_kill
+            .handle_bus_message_now(Bus0Message::IntegrityAlert {
+                detail: "congested".to_owned(),
+            })
+            .expect("alert handled");
+        assert!(guard_with_kill.keys_wiped_confirmed());
+        assert!(!handle.is_alive());
+        assert!(matches!(
+            b5_rx.try_recv().ok(),
+            Some(Bus5Message::ShowTamperPrompt {
+                keys_wiped: true,
+                ..
+            })
+        ));
+        drop(full_tx);
+        drop(guard_with_kill);
+        handle.join();
     }
 }

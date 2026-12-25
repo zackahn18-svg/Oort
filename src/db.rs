@@ -36,14 +36,112 @@ impl DeliveryStatus {
     }
 }
 
-/// Contact metadata stored locally (no central directory or server identifiers).
+const CONTACT_PAYLOAD_MAGIC: [u8; 4] = *b"OCNT";
+const CONTACT_PAYLOAD_VERSION: u8 = 1;
+
+/// Plaintext contact fields held strictly in Bus 1 / Bus 5 RAM before encryption.
+/// Serialized deterministically into `ContactRecord.ciphertext` (never stored readable in SQLite).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContactPayload {
+    pub nickname: String,
+    pub destination: String,
+    pub route_override: Option<String>,
+}
+
+impl ContactPayload {
+    /// Encodes `ContactPayload` into a canonical versioned binary blob ready for Bus 1 AEAD sealing.
+    pub fn encode(&self) -> Result<Vec<u8>, DbError> {
+        let nick = self.nickname.as_bytes();
+        let dest = self.destination.as_bytes();
+        if dest.is_empty() {
+            return Err(DbError::CorruptRecord("contact destination is empty"));
+        }
+        let nick_len =
+            u16::try_from(nick.len()).map_err(|_| DbError::CorruptRecord("nickname too long"))?;
+        let dest_len = u16::try_from(dest.len())
+            .map_err(|_| DbError::CorruptRecord("destination too long"))?;
+        let route_bytes = self.route_override.as_deref().map(str::as_bytes);
+        let route_len = match route_bytes {
+            Some(r) => {
+                u16::try_from(r.len()).map_err(|_| DbError::CorruptRecord("route too long"))?
+            }
+            None => 0,
+        };
+
+        let cap = 4 + 1 + 2 + nick.len() + 2 + dest.len() + 1 + 2 + route_len as usize;
+        let mut out = Vec::with_capacity(cap);
+        out.extend_from_slice(&CONTACT_PAYLOAD_MAGIC);
+        out.push(CONTACT_PAYLOAD_VERSION);
+        out.extend_from_slice(&nick_len.to_be_bytes());
+        out.extend_from_slice(nick);
+        out.extend_from_slice(&dest_len.to_be_bytes());
+        out.extend_from_slice(dest);
+        match route_bytes {
+            Some(r) => {
+                out.push(1);
+                out.extend_from_slice(&route_len.to_be_bytes());
+                out.extend_from_slice(r);
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u16.to_be_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decodes a canonical `ContactPayload` blob decrypted by Bus 1.
+    pub fn decode(bytes: &[u8]) -> Result<Self, DbError> {
+        if bytes.len() < 4 + 1 + 2 + 2 + 1 + 2
+            || bytes[0..4] != CONTACT_PAYLOAD_MAGIC
+            || bytes[4] != CONTACT_PAYLOAD_VERSION
+        {
+            return Err(DbError::CorruptRecord("invalid contact payload header"));
+        }
+
+        let mut cursor = 5usize;
+        let nick_len = read_u16_be(bytes, &mut cursor)? as usize;
+        let nickname = read_utf8(bytes, &mut cursor, nick_len, "contact nickname")?;
+
+        let dest_len = read_u16_be(bytes, &mut cursor)? as usize;
+        if dest_len == 0 {
+            return Err(DbError::CorruptRecord("contact destination is empty"));
+        }
+        let destination = read_utf8(bytes, &mut cursor, dest_len, "contact destination")?;
+
+        if cursor >= bytes.len() {
+            return Err(DbError::CorruptRecord("truncated contact route flag"));
+        }
+        let has_route = bytes[cursor];
+        cursor += 1;
+        let route_len = read_u16_be(bytes, &mut cursor)? as usize;
+        let route_override = match has_route {
+            0 if route_len == 0 => None,
+            1 => Some(read_utf8(bytes, &mut cursor, route_len, "contact route")?),
+            _ => return Err(DbError::CorruptRecord("invalid contact route flag")),
+        };
+
+        if cursor != bytes.len() {
+            return Err(DbError::CorruptRecord("trailing bytes in contact payload"));
+        }
+
+        Ok(Self {
+            nickname,
+            destination,
+            route_override,
+        })
+    }
+}
+
+/// Encrypted contact record stored locally in Bus 2 (`oort.sqlite`).
+/// Nicknames, `.b32.i2p`/`.onion` addresses, and route overrides are stored strictly
+/// inside `ciphertext` (encrypted by Bus 1 with AAD binding `id`, `verified`, `created_at`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContactRecord {
     pub id: String,
-    pub nickname: String,
-    pub destination: String,
+    pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
     pub verified: bool,
-    pub route_override: Option<String>,
     pub created_at: i64,
 }
 
@@ -156,10 +254,9 @@ impl LocalStore {
 
             CREATE TABLE IF NOT EXISTS contacts (
                 id TEXT PRIMARY KEY NOT NULL,
-                nickname TEXT NOT NULL,
-                destination TEXT NOT NULL,
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL,
                 verified INTEGER NOT NULL DEFAULT 0,
-                route_override TEXT,
                 created_at INTEGER NOT NULL
             );
 
@@ -193,81 +290,134 @@ impl LocalStore {
             ",
         )?;
 
+        // Scrub and replace any pre-release plaintext `contacts` table containing a `nickname` column.
+        let mut col_stmt = conn.prepare("PRAGMA table_info(contacts);")?;
+        let col_names = col_stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut has_legacy_plaintext = false;
+        for col in col_names {
+            if col? == "nickname" {
+                has_legacy_plaintext = true;
+                break;
+            }
+        }
+        drop(col_stmt);
+        if has_legacy_plaintext {
+            conn.execute_batch(
+                "
+                DROP TABLE contacts;
+                CREATE TABLE contacts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    nonce BLOB NOT NULL,
+                    ciphertext BLOB NOT NULL,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                VACUUM;
+                ",
+            )?;
+        }
+
         Ok(Self { conn })
     }
 
-    /// Inserts or updates a contact record.
+    /// Inserts or updates an encrypted contact record (rejects empty ciphertext blobs).
     pub fn upsert_contact(&self, contact: &ContactRecord) -> Result<(), DbError> {
+        if contact.ciphertext.is_empty() {
+            return Err(DbError::CorruptRecord("empty contact ciphertext"));
+        }
         self.conn.execute(
             "
-            INSERT INTO contacts (id, nickname, destination, verified, route_override, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO contacts (id, nonce, ciphertext, verified, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5)
             ON CONFLICT(id) DO UPDATE SET
-                nickname = excluded.nickname,
-                destination = excluded.destination,
-                verified = excluded.verified,
-                route_override = excluded.route_override
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                verified = excluded.verified
             ",
             params![
                 contact.id,
-                contact.nickname,
-                contact.destination,
+                contact.nonce.as_slice(),
+                contact.ciphertext.as_slice(),
                 i64::from(contact.verified),
-                contact.route_override,
                 contact.created_at,
             ],
         )?;
         Ok(())
     }
 
-    /// Fetches a single contact by ID.
+    /// Fetches a single encrypted contact record by ID.
     pub fn get_contact(&self, id: &str) -> Result<Option<ContactRecord>, DbError> {
-        self.conn
+        let row = self
+            .conn
             .query_row(
                 "
-                SELECT id, nickname, destination, verified, route_override, created_at
+                SELECT id, nonce, ciphertext, verified, created_at
                 FROM contacts
                 WHERE id = ?1
                 ",
                 params![id],
                 |row| {
-                    Ok(ContactRecord {
-                        id: row.get(0)?,
-                        nickname: row.get(1)?,
-                        destination: row.get(2)?,
-                        verified: row.get::<_, i64>(3)? != 0,
-                        route_override: row.get(4)?,
-                        created_at: row.get(5)?,
-                    })
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Vec<u8>>(1)?,
+                        row.get::<_, Vec<u8>>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
                 },
             )
-            .optional()
-            .map_err(DbError::from)
+            .optional()?;
+
+        match row {
+            Some((id, raw_nonce, ciphertext, verified_raw, created_at)) => {
+                if ciphertext.is_empty() {
+                    return Err(DbError::CorruptRecord("empty contact ciphertext"));
+                }
+                Ok(Some(ContactRecord {
+                    id,
+                    nonce: to_fixed_array::<NONCE_LEN>(&raw_nonce, "contact nonce length")?,
+                    ciphertext,
+                    verified: verified_raw != 0,
+                    created_at,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 
-    /// Lists all contacts ordered alphabetically by local nickname.
+    /// Lists all encrypted contact records ordered deterministically by `(created_at, id)`
+    /// without revealing plaintext nicknames to SQLite.
     pub fn list_contacts(&self) -> Result<Vec<ContactRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             "
-            SELECT id, nickname, destination, verified, route_override, created_at
+            SELECT id, nonce, ciphertext, verified, created_at
             FROM contacts
-            ORDER BY nickname COLLATE NOCASE ASC, id ASC
+            ORDER BY created_at ASC, id ASC
             ",
         )?;
         let rows = stmt.query_map([], |row| {
-            Ok(ContactRecord {
-                id: row.get(0)?,
-                nickname: row.get(1)?,
-                destination: row.get(2)?,
-                verified: row.get::<_, i64>(3)? != 0,
-                route_override: row.get(4)?,
-                created_at: row.get(5)?,
-            })
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
         })?;
 
         let mut contacts = Vec::new();
         for row in rows {
-            contacts.push(row?);
+            let (id, raw_nonce, ciphertext, verified_raw, created_at) = row?;
+            if ciphertext.is_empty() {
+                return Err(DbError::CorruptRecord("empty contact ciphertext"));
+            }
+            contacts.push(ContactRecord {
+                id,
+                nonce: to_fixed_array::<NONCE_LEN>(&raw_nonce, "contact nonce length")?,
+                ciphertext,
+                verified: verified_raw != 0,
+                created_at,
+            });
         }
         Ok(contacts)
     }
@@ -556,6 +706,37 @@ fn to_fixed_array<const N: usize>(bytes: &[u8], detail: &'static str) -> Result<
     bytes.try_into().map_err(|_| DbError::CorruptRecord(detail))
 }
 
+fn read_u16_be(bytes: &[u8], cursor: &mut usize) -> Result<u16, DbError> {
+    let end = cursor
+        .checked_add(2)
+        .ok_or(DbError::CorruptRecord("contact payload overflow"))?;
+    if end > bytes.len() {
+        return Err(DbError::CorruptRecord("truncated contact payload length"));
+    }
+    let val = u16::from_be_bytes([bytes[*cursor], bytes[*cursor + 1]]);
+    *cursor = end;
+    Ok(val)
+}
+
+fn read_utf8(
+    bytes: &[u8],
+    cursor: &mut usize,
+    len: usize,
+    label: &'static str,
+) -> Result<String, DbError> {
+    let end = cursor
+        .checked_add(len)
+        .ok_or(DbError::CorruptRecord("contact payload overflow"))?;
+    if end > bytes.len() {
+        return Err(DbError::CorruptRecord("truncated contact payload field"));
+    }
+    let text = std::str::from_utf8(&bytes[*cursor..end])
+        .map_err(|_| DbError::CorruptRecord(label))?
+        .to_owned();
+    *cursor = end;
+    Ok(text)
+}
+
 #[cfg(unix)]
 fn set_restrictive_dir_permissions(dir: &Path) -> Result<(), DbError> {
     use std::os::unix::fs::PermissionsExt;
@@ -606,29 +787,170 @@ mod tests {
     }
 
     #[test]
-    fn contacts_upsert_and_query() {
-        let store = LocalStore::open_in_memory().expect("open in-memory db");
-        let mut contact = ContactRecord {
-            id: "peer1".to_owned(),
-            nickname: "Ada".to_owned(),
+    fn contacts_payload_round_trip_and_encrypted_disk_storage() {
+        use crate::vault::{SealedBox, TarpitPolicy, VaultEnclave, VaultError};
+
+        let payload = ContactPayload {
+            nickname: "Ada Lovelace".to_owned(),
             destination: "exampledestination.b32.i2p".to_owned(),
+            route_override: Some("tor".to_owned()),
+        };
+        let encoded = payload.encode().expect("encode contact payload");
+        let decoded = ContactPayload::decode(&encoded).expect("decode contact payload");
+        assert_eq!(decoded, payload);
+
+        // Trailing garbage must be rejected.
+        let mut bad = encoded.clone();
+        bad.push(0x00);
+        assert!(ContactPayload::decode(&bad).is_err());
+
+        // Encrypt via Bus 1 (VaultEnclave) using lightweight test Argon2id parameters.
+        let fast_policy = TarpitPolicy {
+            base_memory_kib: 1_024,
+            max_memory_kib: 4_096,
+            base_iterations: 1,
+            max_extra_iterations: 2,
+            parallelism: 1,
+        };
+        let mut enclave = VaultEnclave::new(fast_policy);
+        enclave
+            .create(b"db-contact-pass", None, false)
+            .expect("create vault");
+
+        let unique = format!("oortdbcontacttest{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        let db_path = dir.join("oort.sqlite");
+        let store = LocalStore::open_at(&db_path).expect("open file-backed db");
+
+        // Reject empty ciphertext blobs.
+        assert!(matches!(
+            store.upsert_contact(&ContactRecord {
+                id: "empty".to_owned(),
+                nonce: [0u8; 12],
+                ciphertext: Vec::new(),
+                verified: false,
+                created_at: 1_700_000_000,
+            }),
+            Err(DbError::CorruptRecord(_))
+        ));
+
+        let sealed = enclave
+            .encrypt_contact("peer1", false, 1_700_000_000, &encoded)
+            .expect("encrypt contact");
+        let mut record = ContactRecord {
+            id: "peer1".to_owned(),
+            nonce: sealed.nonce,
+            ciphertext: sealed.ciphertext,
             verified: false,
-            route_override: None,
             created_at: 1_700_000_000,
         };
-        store.upsert_contact(&contact).expect("insert contact");
+        store.upsert_contact(&record).expect("insert contact");
 
-        contact.verified = true;
-        contact.route_override = Some("tor".to_owned());
-        store.upsert_contact(&contact).expect("update contact");
+        // Re-encrypt when flipping verified=true because verified is bound into AAD.
+        let sealed_verified = enclave
+            .encrypt_contact("peer1", true, 1_700_000_000, &encoded)
+            .expect("re-encrypt verified contact");
+        record.verified = true;
+        record.nonce = sealed_verified.nonce;
+        record.ciphertext = sealed_verified.ciphertext;
+        store.upsert_contact(&record).expect("update contact");
+        store.flush_wal().expect("flush wal");
+
+        // Raw SQLite file bytes on disk MUST contain zero plaintext nickname or destination.
+        let raw_db = fs::read(&db_path).expect("read raw sqlite file");
+        assert!(
+            !raw_db
+                .windows(b"Ada Lovelace".len())
+                .any(|w| w == b"Ada Lovelace")
+        );
+        assert!(!raw_db.windows(b".b32.i2p".len()).any(|w| w == b".b32.i2p"));
 
         let loaded = store
             .get_contact("peer1")
             .expect("query contact")
             .expect("contact exists");
         assert!(loaded.verified);
-        assert_eq!(loaded.route_override.as_deref(), Some("tor"));
         assert_eq!(store.list_contacts().expect("list contacts").len(), 1);
+
+        let opened = enclave
+            .decrypt_contact(
+                &loaded.id,
+                loaded.verified,
+                loaded.created_at,
+                &SealedBox {
+                    nonce: loaded.nonce,
+                    ciphertext: loaded.ciphertext.clone(),
+                },
+            )
+            .expect("decrypt contact");
+        assert_eq!(ContactPayload::decode(&opened).expect("decode"), payload);
+
+        // Tampering with verified bit breaks AEAD authentication.
+        assert_eq!(
+            enclave.decrypt_contact(
+                &loaded.id,
+                !loaded.verified,
+                loaded.created_at,
+                &SealedBox {
+                    nonce: loaded.nonce,
+                    ciphertext: loaded.ciphertext,
+                },
+            ),
+            Err(VaultError::CryptoFailed)
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_plaintext_contacts_table_is_scrubbed_and_migrated() {
+        let unique = format!("oortdbmigratetest{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).expect("create dir");
+        let db_path = dir.join("oort.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).expect("open legacy db");
+            conn.execute_batch(
+                "
+                CREATE TABLE contacts (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    nickname TEXT NOT NULL,
+                    destination TEXT NOT NULL,
+                    verified INTEGER NOT NULL DEFAULT 0,
+                    route_override TEXT,
+                    created_at INTEGER NOT NULL
+                );
+                INSERT INTO contacts (id, nickname, destination, verified, route_override, created_at)
+                VALUES ('old1', 'LegacySecretName', 'oldpeer.b32.i2p', 0, NULL, 100);
+                ",
+            )
+            .expect("seed legacy plaintext contact");
+        }
+
+        let store = LocalStore::open_at(&db_path).expect("migrate legacy db");
+        assert!(
+            store
+                .list_contacts()
+                .expect("empty encrypted contacts")
+                .is_empty()
+        );
+        store.flush_wal().expect("flush wal");
+        drop(store);
+
+        let raw_db = fs::read(&db_path).expect("read migrated db");
+        assert!(
+            !raw_db
+                .windows(b"LegacySecretName".len())
+                .any(|w| w == b"LegacySecretName")
+        );
+        assert!(
+            !raw_db
+                .windows(b"oldpeer.b32.i2p".len())
+                .any(|w| w == b"oldpeer.b32.i2p")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
