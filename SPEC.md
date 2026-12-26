@@ -66,8 +66,8 @@ All internal components are separated into six numbered compartments running acr
 	◦	Every gradient in the UI (outgoing bubbles, status pills, primary action buttons) is subtly animated and non-static.
 	◦	Messages and buttons use damped Hooke’s Law spring physics so interactions feel tactile and alive.
 	◦	Controlled by a continuous Animation Intensity slider (0% to 100%) in GUI Settings (0% freezes motion and skips the intro for zero idle GPU/battery drain; 100% enables full spring bounce and rich gradient drift).
-	•	Startup Intro (intro.rs):
-	◦	A 5-second pure-Rust native `wgpu` 3D scene (Metal on macOS, Vulkan on Linux/NVIDIA, DirectX 12 / Vulkan on Windows/NVIDIA) gliding down a serene, overgrown nighttime mangrove river with aerial prop roots, a starlit sky, and flickering torches lighting a warmly glowing wooden stilt house. Fades smoothly into the Ochre-Tinted Stone chat canvas (`4.0s -> 5.0s`) with zero text or branding overlays, freeing all GPU/RAM resources immediately afterward.
+	•	Startup Intro (engine.rs & intro.rs):
+	◦	A 5-second pure-Rust native `wgpu` 3D scene (Metal on macOS, Vulkan on Linux/NVIDIA, DirectX 12 / Vulkan on Windows/NVIDIA) built on a dedicated 5-pass HDR PBR RenderGraph (`engine.rs`) gliding down a serene, overgrown nighttime mangrove river with aerial prop roots, a starlit sky, and flickering torches lighting a warmly glowing wooden stilt house. Includes high-poly geometry, vertex displacement, procedural textures, hardware-instanced alpha-cut foliage, soft shadows, subsurface scattering, planar river reflection, animated normals, raymarched volumetric fog, and emissive HDR bloom. Fades smoothly into the Ochre-Tinted Stone chat canvas (`4.0s -> 5.0s`) with zero text or branding overlays, freeing all GPU/RAM resources immediately afterward.
 	•	Zero-Login-Stress UX:
 	◦	No account signup—first launch opens a welcoming local vault setup card.
 	◦	One-click oort://invite/... friend invites, local nicknames, and 16-emoji (96-bit) + 60-digit BLAKE3 verification codes.
@@ -82,5 +82,5 @@ All internal components are separated into six numbered compartments running acr
 	•	Milestone 2: Bus 1 & Bus 2 local vault unlock (Argon2id progressive tarpit, optional offline MFA, encrypted SQLite storage, fastops.rs securezero assembly).
 	•	Milestone 3: Bus 5 Ochre-Tinted Stone egui chat UI, damped spring physics, Animation Intensity slider, and the Four-Column Pantheon viewer.
 	•	Milestone 4: Bus 3 & Bus 4 i2pd SAMv3 P2P messaging, one-click invites, and serverless BLAKE3 group gossip sync.
-	•	Milestone 5: 5-second native `wgpu` 3D nighttime mangrove river & torch-lit stilt house intro (intro.rs) with zero text/branding overlays, and Bus 0 tamper-detection modal.
+	•	Milestone 5: 5-second native `wgpu` high-poly 3D nighttime mangrove river & torch-lit stilt house intro (engine.rs & intro.rs) with zero text/branding overlays, and Bus 0 tamper-detection modal.
 	•	Milestone 6: Cross-platform GitHub Actions packaging (.dmg, .rpm, .deb, .exe with b3sum checksums) and native Qubes OS qrexec multi-VM split mode.

@@ -3,6 +3,7 @@
 mod bus;
 mod config;
 mod db;
+mod engine;
 mod fastops;
 mod guard;
 mod intro;
