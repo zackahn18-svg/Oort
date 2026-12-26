@@ -3,7 +3,7 @@
 use crate::bus::{Bus2Message, Bus3Message, Bus4Message, Bus5Message, TransportEvent};
 use crate::db::{DeliveryStatus, MessageRecord, OutboxRecord};
 use crate::transport::{OpaquePacket, TransportError, resolve_route};
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use crate::vault::VaultEnclave;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -14,6 +14,7 @@ const INVITE_PREFIX: &str = "oort://invite/v1/";
 const INVITE_SIGN_CONTEXT: &[u8] = b"oort.sync.invite.v1";
 const MEMBER_ADD_SIGN_CONTEXT: &[u8] = b"oort.sync.memberadd.v1";
 const SYNC_MAGIC: [u8; 4] = *b"OSYN";
+const SYNC_PAD_MAGIC: [u8; 4] = *b"OPAD";
 const PACKET_DIRECT_OR_GROUP: u8 = 0x01;
 const PACKET_DIGEST_SUMMARY: u8 = 0x02;
 const PACKET_FETCH_MISSING: u8 = 0x03;
@@ -24,11 +25,15 @@ pub const MAX_GOSSIP_DIGESTS: usize = 512;
 const MAX_SEEN_CACHE: usize = 4_096;
 const MAX_CONVERSATION_ID_LEN: usize = 128;
 
-/// Fixed wire size for every `DigestSummary` packet so observers cannot infer
-/// conversation message counts or conversation ID lengths from packet sizes:
+/// Fixed inner size for every `DigestSummary` payload:
 /// `4 (magic) + 1 (kind) + 2 (conv_len) + 128 (conv slot) + 2 (real_count) + 512 * 32 = 16,521` bytes.
 pub const FIXED_DIGEST_SUMMARY_WIRE_LEN: usize =
     4 + 1 + 2 + MAX_CONVERSATION_ID_LEN + 2 + (MAX_GOSSIP_DIGESTS * 32);
+
+/// Fixed outer wire size for every `SyncWirePacket` (messages, digest summaries,
+/// fetch requests, and member additions) so network observers cannot infer
+/// packet types or message lengths from frame sizes.
+pub const FIXED_WIRE_PACKET_LEN: usize = 16_640;
 
 /// Replay window bounds (Decision 8):
 /// - Reject messages timestamped more than 10 minutes ahead of local clock.
@@ -64,20 +69,20 @@ const PAIRWISE_EMOJI_CONTEXT: &str = "oort.sync.fingerprint.pairwiseemoji.v2";
 const SAFETY_NUMBER_CONTEXT: &str = "oort.sync.safetynumber.v2";
 const PAIRWISE_SAFETY_CONTEXT: &str = "oort.sync.pairwisesafety.v2";
 
-/// Derives a deterministic 16-emoji (96-bit) verification fingerprint from an Ed25519
+/// Derives a deterministic 16-emoji (96-bit) verification fingerprint from a Ristretto255
 /// public key using domain-separated BLAKE3 KDF (`64^16 ≈ 7.9 × 10^28` combinations).
-pub fn emoji_fingerprint(ed25519_public: &[u8; 32]) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
-    let digest = blake3::derive_key(EMOJI_FINGERPRINT_CONTEXT, ed25519_public);
+pub fn emoji_fingerprint(signing_public: &[u8; 32]) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
+    let digest = blake3::derive_key(EMOJI_FINGERPRINT_CONTEXT, signing_public);
     map_digest_to_emojis(&digest)
 }
 
 /// Derives a symmetric 16-emoji (96-bit) verification fingerprint shared by two peers.
 /// Order-independent: `pairwise_emoji_fingerprint(a, b) == pairwise_emoji_fingerprint(b, a)`.
 pub fn pairwise_emoji_fingerprint(
-    first_ed25519: &[u8; 32],
-    second_ed25519: &[u8; 32],
+    first_signing: &[u8; 32],
+    second_signing: &[u8; 32],
 ) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
-    let (lo, hi) = sorted_key_pair(first_ed25519, second_ed25519);
+    let (lo, hi) = sorted_key_pair(first_signing, second_signing);
     let mut hasher = blake3::Hasher::new_derive_key(PAIRWISE_EMOJI_CONTEXT);
     hasher.update(lo);
     hasher.update(hi);
@@ -85,22 +90,22 @@ pub fn pairwise_emoji_fingerprint(
 }
 
 /// Formats a 16-emoji BLAKE3 verification fingerprint as 4 readable groups of 4 emojis.
-pub fn emoji_fingerprint_string(ed25519_public: &[u8; 32]) -> String {
-    format_emoji_groups(&emoji_fingerprint(ed25519_public))
+pub fn emoji_fingerprint_string(signing_public: &[u8; 32]) -> String {
+    format_emoji_groups(&emoji_fingerprint(signing_public))
 }
 
 /// Formats a symmetric pairwise 16-emoji verification fingerprint as 4 groups of 4 emojis.
 pub fn pairwise_emoji_fingerprint_string(
-    first_ed25519: &[u8; 32],
-    second_ed25519: &[u8; 32],
+    first_signing: &[u8; 32],
+    second_signing: &[u8; 32],
 ) -> String {
-    format_emoji_groups(&pairwise_emoji_fingerprint(first_ed25519, second_ed25519))
+    format_emoji_groups(&pairwise_emoji_fingerprint(first_signing, second_signing))
 }
 
 /// Derives a 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number for a single key.
-pub fn safety_number(ed25519_public: &[u8; 32]) -> String {
+pub fn safety_number(signing_public: &[u8; 32]) -> String {
     let mut hasher = blake3::Hasher::new_derive_key(SAFETY_NUMBER_CONTEXT);
-    hasher.update(ed25519_public);
+    hasher.update(signing_public);
     let mut raw = [0u8; SAFETY_NUMBER_GROUPS * 8];
     hasher.finalize_xof().fill(&mut raw);
     format_safety_number_groups(&raw)
@@ -108,8 +113,8 @@ pub fn safety_number(ed25519_public: &[u8; 32]) -> String {
 
 /// Derives a symmetric 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number
 /// shared by two peers. Order-independent: `(a, b)` and `(b, a)` produce identical codes.
-pub fn pairwise_safety_number(first_ed25519: &[u8; 32], second_ed25519: &[u8; 32]) -> String {
-    let (lo, hi) = sorted_key_pair(first_ed25519, second_ed25519);
+pub fn pairwise_safety_number(first_signing: &[u8; 32], second_signing: &[u8; 32]) -> String {
+    let (lo, hi) = sorted_key_pair(first_signing, second_signing);
     let mut hasher = blake3::Hasher::new_derive_key(PAIRWISE_SAFETY_CONTEXT);
     hasher.update(lo);
     hasher.update(hi);
@@ -175,7 +180,7 @@ pub fn generate_random_group_id() -> Result<String, SyncError> {
 /// Canonical domain-separated transcript signed by Bus 1 (`VaultEnclave::sign`) for an invite.
 pub fn invite_signing_transcript(
     destination: &str,
-    ed25519_public: &[u8; 32],
+    signing_public: &[u8; 32],
     x25519_public: &[u8; 32],
     nickname_hint: Option<&str>,
     route_override: Option<&str>,
@@ -189,21 +194,21 @@ pub fn invite_signing_transcript(
     );
     out.extend_from_slice(INVITE_SIGN_CONTEXT);
     append_len_prefixed(&mut out, dest);
-    out.extend_from_slice(ed25519_public);
+    out.extend_from_slice(signing_public);
     out.extend_from_slice(x25519_public);
     append_len_prefixed(&mut out, nick.as_bytes());
     append_len_prefixed(&mut out, route.as_bytes());
     out
 }
 
-/// Ed25519-signed one-click serverless friend invite:
-/// `oort://invite/v1/<destination>/<ed25519_hex>/<x25519_hex>/<sig_hex>[?nick=...&route=...]`.
+/// Ristretto255-BLAKE3 Schnorr signed one-click serverless friend invite:
+/// `oort://invite/v1/<destination>/<signing_hex>/<x25519_hex>/<sig_hex>[?nick=...&route=...]`.
 /// Bus 1 signs the canonical transcript; Bus 4 verifies the signature before accepting,
-/// while preserving the 4-emoji BLAKE3 fingerprint for optional out-of-band verification.
+/// while preserving the 16-emoji + 60-digit BLAKE3 verification codes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FriendInvite {
     pub destination: String,
-    pub ed25519_public: [u8; 32],
+    pub signing_public: [u8; 32],
     pub x25519_public: [u8; 32],
     pub nickname_hint: Option<String>,
     pub route_override: Option<String>,
@@ -211,11 +216,11 @@ pub struct FriendInvite {
 }
 
 impl FriendInvite {
-    /// Constructs a verified `FriendInvite` from fields and a 64-byte Ed25519 signature
+    /// Constructs a verified `FriendInvite` from fields and a 64-byte Ristretto255-BLAKE3 signature
     /// produced by Bus 1 (`VaultEnclave::sign(&invite_signing_transcript(...))`).
     pub fn new_signed(
         destination: String,
-        ed25519_public: [u8; 32],
+        signing_public: [u8; 32],
         x25519_public: [u8; 32],
         nickname_hint: Option<String>,
         route_override: Option<String>,
@@ -223,7 +228,7 @@ impl FriendInvite {
     ) -> Result<Self, SyncError> {
         let normalized = Self {
             destination: destination.trim().to_owned(),
-            ed25519_public,
+            signing_public,
             x25519_public,
             nickname_hint: clean_optional_field(nickname_hint),
             route_override: clean_optional_field(route_override),
@@ -240,29 +245,32 @@ impl FriendInvite {
     }
 
     pub fn emoji_fingerprint(&self) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
-        emoji_fingerprint(&self.ed25519_public)
+        emoji_fingerprint(&self.signing_public)
     }
 
     pub fn safety_number(&self) -> String {
-        safety_number(&self.ed25519_public)
+        safety_number(&self.signing_public)
     }
 
     /// Canonical byte transcript covered by `self.signature`.
     pub fn signing_transcript(&self) -> Vec<u8> {
         invite_signing_transcript(
             &self.destination,
-            &self.ed25519_public,
+            &self.signing_public,
             &self.x25519_public,
             self.nickname_hint.as_deref(),
             self.route_override.as_deref(),
         )
     }
 
-    /// Cryptographically verifies the Ed25519 signature against `self.ed25519_public`.
+    /// Cryptographically verifies the Ristretto255-BLAKE3 Schnorr signature against `self.signing_public`.
     pub fn verify_signature(&self) -> Result<(), SyncError> {
         let transcript = self.signing_transcript();
-        verify_ed25519(&self.ed25519_public, &transcript, &self.signature)
-            .map_err(|_| SyncError::InvalidInviteSignature)
+        if VaultEnclave::verify(&self.signing_public, &transcript, &self.signature) {
+            Ok(())
+        } else {
+            Err(SyncError::InvalidInviteSignature)
+        }
     }
 
     /// Formats the signed invite into a self-contained `oort://invite/v1/...` URI.
@@ -274,7 +282,7 @@ impl FriendInvite {
         let mut uri = format!(
             "{INVITE_PREFIX}{}/{}/{}/{}",
             self.destination.trim(),
-            encode_hex(&self.ed25519_public),
+            encode_hex(&self.signing_public),
             encode_hex(&self.x25519_public),
             encode_hex(&self.signature),
         );
@@ -321,20 +329,20 @@ impl FriendInvite {
             .to_owned();
         let ed_hex = segments
             .next()
-            .ok_or(SyncError::InvalidInviteUri("missing Ed25519 public key"))?;
+            .ok_or(SyncError::InvalidInviteUri("missing signing public key"))?;
         let x_hex = segments
             .next()
             .ok_or(SyncError::InvalidInviteUri("missing X25519 public key"))?;
         let sig_hex = segments
             .next()
-            .ok_or(SyncError::InvalidInviteUri("missing Ed25519 signature"))?;
+            .ok_or(SyncError::InvalidInviteUri("missing signing signature"))?;
         if segments.next().is_some() {
             return Err(SyncError::InvalidInviteUri(
                 "unexpected trailing path segments",
             ));
         }
 
-        let ed25519_public = decode_hex_fixed::<32>(ed_hex, SyncError::InvalidHexKey)?;
+        let signing_public = decode_hex_fixed::<32>(ed_hex, SyncError::InvalidHexKey)?;
         let x25519_public = decode_hex_fixed::<32>(x_hex, SyncError::InvalidHexKey)?;
         let signature = decode_hex_fixed::<64>(sig_hex, SyncError::InvalidInviteSignature)?;
 
@@ -361,7 +369,7 @@ impl FriendInvite {
 
         Self::new_signed(
             destination,
-            ed25519_public,
+            signing_public,
             x25519_public,
             nickname_hint,
             route_override,
@@ -374,7 +382,7 @@ impl FriendInvite {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PeerEndpoint {
     pub destination: String,
-    pub ed25519_public: [u8; 32],
+    pub signing_public: [u8; 32],
     pub x25519_public: [u8; 32],
     pub route_override: Option<String>,
 }
@@ -384,7 +392,7 @@ pub struct PeerEndpoint {
 pub fn member_addition_signing_transcript(
     conversation_id: &str,
     new_member: &PeerEndpoint,
-    added_by_ed25519: &[u8; 32],
+    added_by_signing: &[u8; 32],
     added_at: i64,
 ) -> Vec<u8> {
     let conv = conversation_id.as_bytes();
@@ -402,23 +410,23 @@ pub fn member_addition_signing_transcript(
     out.extend_from_slice(MEMBER_ADD_SIGN_CONTEXT);
     append_len_prefixed(&mut out, conv);
     append_len_prefixed(&mut out, dest);
-    out.extend_from_slice(&new_member.ed25519_public);
+    out.extend_from_slice(&new_member.signing_public);
     out.extend_from_slice(&new_member.x25519_public);
     append_len_prefixed(&mut out, route);
-    out.extend_from_slice(added_by_ed25519);
+    out.extend_from_slice(added_by_signing);
     out.extend_from_slice(&added_at.to_be_bytes());
     out
 }
 
 /// Cryptographically signed group member-addition certificate (Decision 3).
 /// Any existing verified member of `conversation_id` can invite a new member,
-/// provided `signature_hi || signature_lo` verifies under `added_by_ed25519`.
+/// provided `signature_hi || signature_lo` verifies under `added_by_signing`.
 /// (Split into two 32-byte halves so standard `serde` derive works without extra crates.)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedMemberAddition {
     pub conversation_id: String,
     pub new_member: PeerEndpoint,
-    pub added_by_ed25519: [u8; 32],
+    pub added_by_signing: [u8; 32],
     pub added_at: i64,
     pub signature_hi: [u8; 32],
     pub signature_lo: [u8; 32],
@@ -428,7 +436,7 @@ impl SignedMemberAddition {
     pub fn from_signature(
         conversation_id: String,
         new_member: PeerEndpoint,
-        added_by_ed25519: [u8; 32],
+        added_by_signing: [u8; 32],
         added_at: i64,
         signature: [u8; 64],
     ) -> Self {
@@ -439,7 +447,7 @@ impl SignedMemberAddition {
         Self {
             conversation_id,
             new_member,
-            added_by_ed25519,
+            added_by_signing,
             added_at,
             signature_hi,
             signature_lo,
@@ -465,12 +473,15 @@ impl SignedMemberAddition {
         let transcript = member_addition_signing_transcript(
             &self.conversation_id,
             &self.new_member,
-            &self.added_by_ed25519,
+            &self.added_by_signing,
             self.added_at,
         );
         let sig = self.signature_bytes();
-        verify_ed25519(&self.added_by_ed25519, &transcript, &sig)
-            .map_err(|_| SyncError::InvalidMemberSignature)
+        if VaultEnclave::verify(&self.added_by_signing, &transcript, &sig) {
+            Ok(())
+        } else {
+            Err(SyncError::InvalidMemberSignature)
+        }
     }
 
     /// Computes a deterministic 32-byte BLAKE3 event ID for deduplicating gossip relays.
@@ -479,7 +490,7 @@ impl SignedMemberAddition {
         let transcript = member_addition_signing_transcript(
             &self.conversation_id,
             &self.new_member,
-            &self.added_by_ed25519,
+            &self.added_by_signing,
             self.added_at,
         );
         hasher.update(&transcript);
@@ -547,12 +558,32 @@ pub enum SyncWirePacket {
         conversation_id: String,
         missing: Vec<[u8; 32]>,
     },
-    /// Propagates an Ed25519-signed group member-addition certificate.
+    /// Propagates a Ristretto255-BLAKE3-signed group member-addition certificate.
     MemberAdded(SignedMemberAddition),
 }
 
 impl SyncWirePacket {
+    /// Encodes any `SyncWirePacket` into a uniform `FIXED_WIRE_PACKET_LEN`-byte frame
+    /// (`OPAD` magic + 4-byte inner length + inner payload + random padding).
     pub fn encode(&self) -> Result<Vec<u8>, SyncError> {
+        let inner = self.encode_inner()?;
+        let max_inner = FIXED_WIRE_PACKET_LEN - 8;
+        if inner.len() > max_inner {
+            return Err(SyncError::MalformedWirePacket(
+                "wire packet exceeds fixed frame size",
+            ));
+        }
+
+        let mut out = vec![0u8; FIXED_WIRE_PACKET_LEN];
+        out[0..4].copy_from_slice(&SYNC_PAD_MAGIC);
+        out[4..8].copy_from_slice(&(inner.len() as u32).to_be_bytes());
+        out[8..8 + inner.len()].copy_from_slice(&inner);
+        getrandom::fill(&mut out[8 + inner.len()..])
+            .map_err(|_| SyncError::MalformedWirePacket("OS CSPRNG unavailable for padding"))?;
+        Ok(out)
+    }
+
+    fn encode_inner(&self) -> Result<Vec<u8>, SyncError> {
         match self {
             Self::EncryptedMessage {
                 conversation_id,
@@ -587,6 +618,21 @@ impl SyncWirePacket {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
+        if bytes.len() != FIXED_WIRE_PACKET_LEN || bytes[0..4] != SYNC_PAD_MAGIC {
+            return Err(SyncError::MalformedWirePacket(
+                "invalid fixed-size wire frame",
+            ));
+        }
+        let inner_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if inner_len < 7 || 8 + inner_len > FIXED_WIRE_PACKET_LEN {
+            return Err(SyncError::MalformedWirePacket(
+                "invalid padded inner length",
+            ));
+        }
+        Self::decode_inner(&bytes[8..8 + inner_len])
+    }
+
+    fn decode_inner(bytes: &[u8]) -> Result<Self, SyncError> {
         if bytes.len() < 7 || bytes[0..4] != SYNC_MAGIC {
             return Err(SyncError::MalformedWirePacket("invalid OSYN magic"));
         }
@@ -719,12 +765,15 @@ impl fmt::Display for SyncError {
             Self::InvalidInviteUri(msg) => write!(f, "invalid oort://invite URI: {msg}"),
             Self::InvalidHexKey => write!(f, "invalid 32-byte hex public key in invite"),
             Self::InvalidInviteSignature => {
-                write!(f, "invite Ed25519 signature verification failed")
+                write!(
+                    f,
+                    "invite Ristretto255-BLAKE3 signature verification failed"
+                )
             }
             Self::InvalidMemberSignature => {
                 write!(
                     f,
-                    "group member-addition Ed25519 signature verification failed"
+                    "group member-addition Ristretto255-BLAKE3 signature verification failed"
                 )
             }
             Self::UnauthorizedMemberAdder => {
@@ -769,7 +818,7 @@ struct PendingFanout {
 /// without holding raw private keys or plaintext messages.
 pub struct SyncEngine {
     local_destination: Option<String>,
-    local_ed25519_public: Option<[u8; 32]>,
+    local_signing_public: Option<[u8; 32]>,
     conversations: HashMap<String, BTreeMap<String, PeerEndpoint>>,
     known_digests: HashMap<String, BTreeSet<[u8; 32]>>,
     cached_messages: BTreeMap<[u8; 32], MessageRecord>,
@@ -787,7 +836,7 @@ impl SyncEngine {
     pub fn new(bus2_tx: mpsc::Sender<Bus2Message>, bus3_tx: mpsc::Sender<Bus3Message>) -> Self {
         Self {
             local_destination: None,
-            local_ed25519_public: None,
+            local_signing_public: None,
             conversations: HashMap::new(),
             known_digests: HashMap::new(),
             cached_messages: BTreeMap::new(),
@@ -814,10 +863,10 @@ impl SyncEngine {
         self
     }
 
-    /// Sets our own public Ed25519 verifying key so local member-addition signatures
+    /// Sets our own public Ristretto255-BLAKE3 verifying key so local member-addition signatures
     /// can be validated alongside peer signatures without exposing private keys to Bus 4.
-    pub fn set_local_ed25519_public(&mut self, public_key: [u8; 32]) {
-        self.local_ed25519_public = Some(public_key);
+    pub fn set_local_signing_public(&mut self, public_key: [u8; 32]) {
+        self.local_signing_public = Some(public_key);
     }
 
     pub fn local_destination(&self) -> Option<&str> {
@@ -906,7 +955,7 @@ impl SyncEngine {
         }
     }
 
-    /// Verifies and applies an Ed25519-signed group member addition (Decision 3),
+    /// Verifies and applies a Ristretto255-BLAKE3-signed group member addition (Decision 3),
     /// then gossips the certificate to all members of `cert.conversation_id`.
     pub async fn apply_and_gossip_member_addition(
         &mut self,
@@ -1026,7 +1075,7 @@ impl SyncEngine {
                 digests,
             }
             .encode()?;
-            debug_assert_eq!(payload.len(), FIXED_DIGEST_SUMMARY_WIRE_LEN);
+            debug_assert_eq!(payload.len(), FIXED_WIRE_PACKET_LEN);
             let control_id = *blake3::hash(&payload).as_bytes();
 
             for peer in peers {
@@ -1414,15 +1463,15 @@ impl SyncEngine {
         cert.verify_signature()?;
 
         let authorized_signer = self
-            .local_ed25519_public
-            .is_some_and(|local_pk| local_pk == cert.added_by_ed25519)
+            .local_signing_public
+            .is_some_and(|local_pk| local_pk == cert.added_by_signing)
             || self
                 .conversations
                 .get(&cert.conversation_id)
                 .is_some_and(|peers| {
                     peers
                         .values()
-                        .any(|p| p.ed25519_public == cert.added_by_ed25519)
+                        .any(|p| p.signing_public == cert.added_by_signing)
                 });
 
         if !authorized_signer {
@@ -1591,16 +1640,6 @@ impl SyncEngine {
     }
 }
 
-fn verify_ed25519(
-    public_key: &[u8; 32],
-    transcript: &[u8],
-    signature: &[u8; 64],
-) -> Result<(), ()> {
-    let verifying = VerifyingKey::from_bytes(public_key).map_err(|_| ())?;
-    let sig = Signature::from_bytes(signature);
-    verifying.verify(transcript, &sig).map_err(|_| ())
-}
-
 fn append_len_prefixed(buf: &mut Vec<u8>, slice: &[u8]) {
     let len = u32::try_from(slice.len()).unwrap_or(u32::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
@@ -1766,11 +1805,11 @@ fn encode_member_addition(cert: &SignedMemberAddition) -> Result<Vec<u8>, SyncEr
     out.extend_from_slice(conv);
     out.extend_from_slice(&(dest.len() as u16).to_be_bytes());
     out.extend_from_slice(dest);
-    out.extend_from_slice(&cert.new_member.ed25519_public);
+    out.extend_from_slice(&cert.new_member.signing_public);
     out.extend_from_slice(&cert.new_member.x25519_public);
     out.extend_from_slice(&(route.len() as u16).to_be_bytes());
     out.extend_from_slice(route);
-    out.extend_from_slice(&cert.added_by_ed25519);
+    out.extend_from_slice(&cert.added_by_signing);
     out.extend_from_slice(&cert.added_at.to_be_bytes());
     out.extend_from_slice(&cert.signature_hi);
     out.extend_from_slice(&cert.signature_lo);
@@ -1795,7 +1834,7 @@ fn decode_member_addition_tail(
         .to_owned();
 
     let mut pos = 2 + dest_len;
-    let ed25519_public: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
+    let signing_public: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
     pos += 32;
     let x25519_public: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
     pos += 32;
@@ -1816,7 +1855,7 @@ fn decode_member_addition_tail(
     };
     pos += route_len;
 
-    let added_by_ed25519: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
+    let added_by_signing: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
     pos += 32;
     let added_at = i64::from_be_bytes(tail[pos..pos + 8].try_into().unwrap());
     pos += 8;
@@ -1828,11 +1867,11 @@ fn decode_member_addition_tail(
         conversation_id,
         new_member: PeerEndpoint {
             destination,
-            ed25519_public,
+            signing_public,
             x25519_public,
             route_override,
         },
-        added_by_ed25519,
+        added_by_signing,
         added_at,
         signature_hi,
         signature_lo,
@@ -1920,35 +1959,35 @@ fn percent_decode(input: &str) -> Result<String, SyncError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ed25519_dalek::{Signer, SigningKey};
+    use crate::vault::{test_schnorr_public_key, test_schnorr_sign};
 
-    fn test_identity(seed_byte: u8, dest: &str) -> (SigningKey, PeerEndpoint) {
-        let sk = SigningKey::from_bytes(&[seed_byte; 32]);
-        let pk = sk.verifying_key().to_bytes();
+    fn test_identity(seed_byte: u8, dest: &str) -> ([u8; 32], PeerEndpoint) {
+        let seed = [seed_byte; 32];
+        let pk = test_schnorr_public_key(&seed);
         let peer = PeerEndpoint {
             destination: dest.to_owned(),
-            ed25519_public: pk,
+            signing_public: pk,
             x25519_public: [seed_byte.wrapping_add(1); 32],
             route_override: None,
         };
-        (sk, peer)
+        (seed, peer)
     }
 
     #[test]
-    fn signed_invite_uri_verifies_ed25519_and_rejects_tampering_or_clearnet() {
+    fn signed_invite_uri_verifies_schnorr_and_rejects_tampering_or_clearnet() {
         let (sk, peer) = test_identity(0x11, "friendnode.b32.i2p");
         let transcript = invite_signing_transcript(
             &peer.destination,
-            &peer.ed25519_public,
+            &peer.signing_public,
             &peer.x25519_public,
             Some("Ada Lovelace"),
             None,
         );
-        let sig = sk.sign(&transcript).to_bytes();
+        let sig = test_schnorr_sign(&sk, &transcript);
 
         let invite = FriendInvite::new_signed(
             peer.destination.clone(),
-            peer.ed25519_public,
+            peer.signing_public,
             peer.x25519_public,
             Some("Ada Lovelace".to_owned()),
             None,
@@ -1974,7 +2013,7 @@ mod tests {
             60
         );
 
-        // Tampering with the nickname query invalidates the Ed25519 signature.
+        // Tampering with the nickname query invalidates the Ristretto255-BLAKE3 signature.
         let tampered_uri = uri.replace("Ada%20Lovelace", "Mallory");
         assert_eq!(
             FriendInvite::from_uri(&tampered_uri),
@@ -1984,16 +2023,16 @@ mod tests {
         // Clearnet destinations fail closed even with a valid signature over that string.
         let clear_transcript = invite_signing_transcript(
             "evil.example.com",
-            &peer.ed25519_public,
+            &peer.signing_public,
             &peer.x25519_public,
             None,
             None,
         );
-        let clear_sig = sk.sign(&clear_transcript).to_bytes();
+        let clear_sig = test_schnorr_sign(&sk, &clear_transcript);
         assert!(matches!(
             FriendInvite::new_signed(
                 "evil.example.com".to_owned(),
-                peer.ed25519_public,
+                peer.signing_public,
                 peer.x25519_public,
                 None,
                 None,
@@ -2004,7 +2043,23 @@ mod tests {
     }
 
     #[test]
-    fn digest_summary_wire_frames_are_padded_to_constant_size() {
+    fn all_wire_packets_are_padded_to_constant_size() {
+        let short_msg = SyncWirePacket::EncryptedMessage {
+            conversation_id: "dm".to_owned(),
+            timestamp: 1_700_000_001,
+            nonce: [0x11; 12],
+            ciphertext: b"ok".to_vec(),
+        }
+        .encode()
+        .expect("encode short msg");
+        let long_msg = SyncWirePacket::EncryptedMessage {
+            conversation_id: "grp0123456789abcdef0123456789abcdef".to_owned(),
+            timestamp: 1_700_000_002,
+            nonce: [0x22; 12],
+            ciphertext: vec![0xAB; 2_048],
+        }
+        .encode()
+        .expect("encode long msg");
         let empty_pkt = SyncWirePacket::DigestSummary {
             conversation_id: "g".to_owned(),
             digests: vec![],
@@ -2017,9 +2072,46 @@ mod tests {
         }
         .encode()
         .expect("encode 19");
+        let fetch_pkt = SyncWirePacket::FetchMissing {
+            conversation_id: "dm".to_owned(),
+            missing: vec![[0x99; 32]],
+        }
+        .encode()
+        .expect("encode fetch");
+        let (sk, peer) = test_identity(0x55, "peer.b32.i2p");
+        let transcript =
+            member_addition_signing_transcript("grp", &peer, &peer.signing_public, 1_700_000_010);
+        let member_pkt = SyncWirePacket::MemberAdded(SignedMemberAddition::from_signature(
+            "grp".to_owned(),
+            peer.clone(),
+            peer.signing_public,
+            1_700_000_010,
+            test_schnorr_sign(&sk, &transcript),
+        ))
+        .encode()
+        .expect("encode member add");
 
-        assert_eq!(empty_pkt.len(), FIXED_DIGEST_SUMMARY_WIRE_LEN);
-        assert_eq!(many_pkt.len(), FIXED_DIGEST_SUMMARY_WIRE_LEN);
+        for frame in [
+            &short_msg,
+            &long_msg,
+            &empty_pkt,
+            &many_pkt,
+            &fetch_pkt,
+            &member_pkt,
+        ] {
+            assert_eq!(frame.len(), FIXED_WIRE_PACKET_LEN);
+        }
+
+        // Truncated or oversized frames must be rejected.
+        assert!(SyncWirePacket::decode(&short_msg[..FIXED_WIRE_PACKET_LEN - 1]).is_err());
+        let oversized = SyncWirePacket::EncryptedMessage {
+            conversation_id: "dm".to_owned(),
+            timestamp: 1_700_000_003,
+            nonce: [0x33; 12],
+            ciphertext: vec![0xCD; FIXED_WIRE_PACKET_LEN],
+        }
+        .encode();
+        assert!(oversized.is_err());
 
         match SyncWirePacket::decode(&many_pkt).expect("decode padded") {
             SyncWirePacket::DigestSummary {
@@ -2029,6 +2121,12 @@ mod tests {
                 assert_eq!(conversation_id, "grp0123456789abcdef0123456789abcdef");
                 assert_eq!(digests.len(), 19);
                 assert_eq!(digests[0], [0x42; 32]);
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+        match SyncWirePacket::decode(&short_msg).expect("decode short msg") {
+            SyncWirePacket::EncryptedMessage { ciphertext, .. } => {
+                assert_eq!(ciphertext, b"ok");
             }
             other => panic!("unexpected packet: {other:?}"),
         }
@@ -2044,7 +2142,7 @@ mod tests {
         let group_id = generate_random_group_id().expect("random group id");
         let (ada_sk, ada_peer) = test_identity(0x21, "ada.b32.i2p");
         let (_soren_sk, soren_peer) = test_identity(0x31, "soren.b32.i2p");
-        let (mallory_sk, _mallory_peer) = test_identity(0x41, "mallory.b32.i2p");
+        let (mallory_sk, mallory_peer) = test_identity(0x41, "mallory.b32.i2p");
 
         engine.set_conversation_peers(&group_id, vec![ada_peer.clone()]);
 
@@ -2052,15 +2150,15 @@ mod tests {
         let bad_transcript = member_addition_signing_transcript(
             &group_id,
             &soren_peer,
-            &mallory_sk.verifying_key().to_bytes(),
+            &mallory_peer.signing_public,
             1_700_000_010,
         );
         let bad_cert = SignedMemberAddition::from_signature(
             group_id.clone(),
             soren_peer.clone(),
-            mallory_sk.verifying_key().to_bytes(),
+            mallory_peer.signing_public,
             1_700_000_010,
-            mallory_sk.sign(&bad_transcript).to_bytes(),
+            test_schnorr_sign(&mallory_sk, &bad_transcript),
         );
         assert_eq!(
             engine.apply_and_gossip_member_addition(bad_cert).await,
@@ -2071,15 +2169,15 @@ mod tests {
         let good_transcript = member_addition_signing_transcript(
             &group_id,
             &soren_peer,
-            &ada_peer.ed25519_public,
+            &ada_peer.signing_public,
             1_700_000_010,
         );
         let good_cert = SignedMemberAddition::from_signature(
             group_id.clone(),
             soren_peer.clone(),
-            ada_peer.ed25519_public,
+            ada_peer.signing_public,
             1_700_000_010,
-            ada_sk.sign(&good_transcript).to_bytes(),
+            test_schnorr_sign(&ada_sk, &good_transcript),
         );
         let added = engine
             .apply_and_gossip_member_addition(good_cert)
@@ -2347,7 +2445,7 @@ mod tests {
 
         match bus3_rx.try_recv().expect("auto summary on session ready") {
             Bus3Message::QueueOutbound(pkt) => {
-                assert_eq!(pkt.ciphertext_frame.len(), FIXED_DIGEST_SUMMARY_WIRE_LEN);
+                assert_eq!(pkt.ciphertext_frame.len(), FIXED_WIRE_PACKET_LEN);
             }
             other => panic!("unexpected bus3 msg: {other:?}"),
         }

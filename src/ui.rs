@@ -107,7 +107,7 @@ enum ActiveView {
 struct PeerItem {
     nickname: String,
     destination_short: String,
-    ed25519_public: [u8; 32],
+    signing_public: [u8; 32],
     verified: bool,
 }
 
@@ -146,13 +146,13 @@ impl Default for ChatUi {
             PeerItem {
                 nickname: "Ada".to_owned(),
                 destination_short: "7x4k...9m2p.b32.i2p".to_owned(),
-                ed25519_public: *blake3::hash(b"oort.preview.ada").as_bytes(),
+                signing_public: *blake3::hash(b"oort.preview.ada").as_bytes(),
                 verified: true,
             },
             PeerItem {
                 nickname: "Soren".to_owned(),
                 destination_short: "3q8v...5n1c.b32.i2p".to_owned(),
-                ed25519_public: *blake3::hash(b"oort.preview.soren").as_bytes(),
+                signing_public: *blake3::hash(b"oort.preview.soren").as_bytes(),
                 verified: false,
             },
         ];
@@ -597,7 +597,7 @@ impl ChatUi {
         let peer = &self.peers[self.selected_peer];
         let peer_name = peer.nickname.clone();
         let peer_dest = peer.destination_short.clone();
-        let peer_ed_pk = peer.ed25519_public;
+        let peer_signing_pk = peer.signing_public;
         let peer_verified = peer.verified;
 
         egui::Panel::top("topbar")
@@ -668,7 +668,7 @@ impl ChatUi {
                                     .color(DUSTY_UMBER),
                             );
                             ui.label(
-                                egui::RichText::new(emoji_fingerprint_string(&peer_ed_pk))
+                                egui::RichText::new(emoji_fingerprint_string(&peer_signing_pk))
                                     .size(14.5)
                                     .color(CHARCOAL_SLATE),
                             );
@@ -680,7 +680,7 @@ impl ChatUi {
                                     .color(DUSTY_UMBER),
                             );
                             ui.label(
-                                egui::RichText::new(safety_number(&peer_ed_pk))
+                                egui::RichText::new(safety_number(&peer_signing_pk))
                                     .size(12.0)
                                     .monospace()
                                     .color(CHARCOAL_SLATE),

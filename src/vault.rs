@@ -5,7 +5,9 @@ use crate::fastops::{SecretBytes, cteq, securezero};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
+use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
+use curve25519_dalek::scalar::Scalar;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,6 +20,10 @@ const VAULT_VERSION: u8 = 1;
 const VAULT_AAD: &[u8] = b"oort.vault.v1";
 const KEYFILE_CONTEXT: &str = "oort.vault.keyfile.v1";
 const TARPIT_CONTEXT: &str = "oort.vault.tarpit.v1";
+const SCHNORR_SK_CONTEXT: &str = "oort.schnorr.ristretto255.sk.v1";
+const SCHNORR_NONCE_KEY_CONTEXT: &str = "oort.schnorr.ristretto255.noncekey.v1";
+const SCHNORR_NONCE_CONTEXT: &str = "oort.schnorr.ristretto255.nonce.v1";
+const SCHNORR_CHALLENGE_CONTEXT: &str = "oort.schnorr.ristretto255.challenge.v1";
 const PEER_WRAP_KDF_CONTEXT: &str = "oort.vault.peerwrap.v1";
 const PEER_WRAP_NONCE_CONTEXT: &str = "oort.vault.peerwrap.nonce.v1";
 const PEER_TAG_CONTEXT: &str = "oort.vault.peertag.v1";
@@ -106,17 +112,17 @@ pub struct SealedBox {
     pub ciphertext: Vec<u8>,
 }
 
-/// Bound public identity pair `(Ed25519 signing key, X25519 key-exchange key)` for a peer.
+/// Bound public identity pair `(Ristretto255 signing key, X25519 key-exchange key)` for a peer.
 /// Verified together in `open_from_peer` to prevent key-misbinding attacks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerIdentity {
-    pub ed25519_public: [u8; 32],
+    pub signing_public: [u8; 32],
     pub x25519_public: [u8; 32],
 }
 
 /// End-to-end encrypted peer or group message produced by Bus 1.
 /// Carries an ephemeral X25519 key, blinded per-recipient wrapped content keys,
-/// ChaCha20-Poly1305 ciphertext, and an Ed25519 sender signature.
+/// ChaCha20-Poly1305 ciphertext, and a Ristretto255-BLAKE3 Schnorr sender signature.
 /// Drops directly into `sync::OutboundEnvelope` and `db::MessageRecord`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SealedPeerMessage {
@@ -127,7 +133,7 @@ pub struct SealedPeerMessage {
 /// Decrypted peer or group message along with its verified sender identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenedPeerMessage {
-    pub sender_ed25519_public: [u8; 32],
+    pub sender_signing_public: [u8; 32],
     pub sender_x25519_public: [u8; 32],
     pub plaintext: Vec<u8>,
 }
@@ -165,7 +171,12 @@ impl fmt::Display for VaultError {
             Self::InvalidPeerKey => write!(f, "invalid peer X25519 public key"),
             Self::InvalidRecipients => write!(f, "invalid envelope recipient list"),
             Self::UnauthorizedSender => write!(f, "sender identity is not authorized"),
-            Self::InvalidSignature => write!(f, "message Ed25519 signature verification failed"),
+            Self::InvalidSignature => {
+                write!(
+                    f,
+                    "message Ristretto255-BLAKE3 signature verification failed"
+                )
+            }
             Self::NotARecipient => write!(f, "local vault is not a recipient of this message"),
             Self::RandomnessFailed => write!(f, "OS cryptographic randomness unavailable"),
             Self::KdfFailed => write!(f, "Argon2id key derivation failed"),
@@ -177,14 +188,14 @@ impl fmt::Display for VaultError {
 impl std::error::Error for VaultError {}
 
 struct UnlockedKeys {
-    ed25519_seed: SecretBytes<32>,
+    signing_seed: SecretBytes<32>,
     x25519_secret: SecretBytes<32>,
     storage_key: SecretBytes<32>,
     totp_secret: Option<SecretBytes<32>>,
 }
 
 /// Bus 1 — Offline Vault & Key Enclave.
-/// Holds unlocked Ed25519, X25519, and ChaCha20-Poly1305 keys strictly in RAM
+/// Holds unlocked Ristretto255, X25519, and ChaCha20-Poly1305 keys strictly in RAM
 /// and zeroizes them deterministically via `fastops::securezero` on lock or drop.
 pub struct VaultEnclave {
     keys: Option<UnlockedKeys>,
@@ -308,7 +319,7 @@ impl VaultEnclave {
         securezero(&mut bundle);
 
         let unlocked = UnlockedKeys {
-            ed25519_seed: SecretBytes::new(ed_bytes),
+            signing_seed: SecretBytes::new(ed_bytes),
             x25519_secret: SecretBytes::new(x_bytes),
             storage_key: SecretBytes::new(storage_bytes),
             totp_secret,
@@ -428,7 +439,7 @@ impl VaultEnclave {
         securezero(&mut plaintext);
 
         self.keys = Some(UnlockedKeys {
-            ed25519_seed: SecretBytes::new(ed_bytes),
+            signing_seed: SecretBytes::new(ed_bytes),
             x25519_secret: SecretBytes::new(x_bytes),
             storage_key: SecretBytes::new(storage_bytes),
             totp_secret,
@@ -441,10 +452,9 @@ impl VaultEnclave {
         Ok(())
     }
 
-    pub fn ed25519_public_key(&self) -> Result<[u8; 32], VaultError> {
+    pub fn signing_public_key(&self) -> Result<[u8; 32], VaultError> {
         let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
-        let signing = SigningKey::from_bytes(keys.ed25519_seed.as_array());
-        Ok(signing.verifying_key().to_bytes())
+        derive_schnorr_public(keys.signing_seed.as_array())
     }
 
     pub fn x25519_public_key(&self) -> Result<[u8; 32], VaultError> {
@@ -453,18 +463,42 @@ impl VaultEnclave {
         Ok(X25519PublicKey::from(&secret).to_bytes())
     }
 
+    /// Signs `message` using a Ristretto255 + BLAKE3 Schnorr signature (zero SHA-2).
     pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], VaultError> {
         let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
-        let signing = SigningKey::from_bytes(keys.ed25519_seed.as_array());
-        Ok(signing.sign(message).to_bytes())
+        sign_ristretto_schnorr(keys.signing_seed.as_array(), message)
     }
 
+    /// Verifies a Ristretto255 + BLAKE3 Schnorr signature in constant time against `public_key`.
+    /// Rejects the identity point `[0u8; 32]`, invalid point encodings, zero `R`/`s`,
+    /// and non-canonical scalars.
     pub fn verify(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-        let Ok(verifying) = VerifyingKey::from_bytes(public_key) else {
+        if cteq(public_key, &[0u8; 32]) {
+            return false;
+        }
+        let Some(pk_point) = CompressedRistretto(*public_key).decompress() else {
             return false;
         };
-        let sig = Signature::from_bytes(signature);
-        verifying.verify(message, &sig).is_ok()
+
+        let mut r_bytes = [0u8; 32];
+        let mut s_bytes = [0u8; 32];
+        r_bytes.copy_from_slice(&signature[0..32]);
+        s_bytes.copy_from_slice(&signature[32..64]);
+        if cteq(&r_bytes, &[0u8; 32]) || cteq(&s_bytes, &[0u8; 32]) {
+            return false;
+        }
+
+        let Some(r_point) = CompressedRistretto(r_bytes).decompress() else {
+            return false;
+        };
+        let Some(s) = Option::<Scalar>::from(Scalar::from_canonical_bytes(s_bytes)) else {
+            return false;
+        };
+
+        let c = compute_schnorr_challenge(&r_bytes, public_key, message);
+        let lhs: RistrettoPoint = RISTRETTO_BASEPOINT_POINT * s;
+        let rhs: RistrettoPoint = r_point + (pk_point * c);
+        cteq(&lhs.compress().to_bytes(), &rhs.compress().to_bytes())
     }
 
     pub fn key_exchange(&self, peer_public: &[u8; 32]) -> Result<SecretBytes<32>, VaultError> {
@@ -543,7 +577,7 @@ impl VaultEnclave {
     /// - Uses blinded per-recipient tags so wire observers cannot read recipient public keys.
     /// - Combines ephemeral and static X25519 DH shared secrets via BLAKE3 KDF, rejecting
     ///   all-zero low-order outputs.
-    /// - Signs the entire header, recipient wrap table, nonce, and ciphertext with Ed25519.
+    /// - Signs the entire header, recipient wrap table, nonce, and ciphertext with Ristretto255-BLAKE3 Schnorr.
     pub fn seal_for_peers(
         &self,
         conversation_id: &str,
@@ -561,8 +595,7 @@ impl VaultEnclave {
             return Err(VaultError::InvalidRecipients);
         }
 
-        let signing = SigningKey::from_bytes(keys.ed25519_seed.as_array());
-        let sender_ed_pk = signing.verifying_key().to_bytes();
+        let sender_sig_pk = derive_schnorr_public(keys.signing_seed.as_array())?;
         let sender_x_sk = StaticSecret::from(*keys.x25519_secret.as_array());
         let sender_x_pk = X25519PublicKey::from(&sender_x_sk).to_bytes();
 
@@ -601,7 +634,7 @@ impl VaultEnclave {
         let mut header = Vec::with_capacity(header_len);
         header.extend_from_slice(&PEER_ENVELOPE_MAGIC);
         header.push(PEER_ENVELOPE_VERSION);
-        header.extend_from_slice(&sender_ed_pk);
+        header.extend_from_slice(&sender_sig_pk);
         header.extend_from_slice(&sender_x_pk);
         header.extend_from_slice(&eph_pk);
         header.extend_from_slice(&wrap_count.to_be_bytes());
@@ -663,7 +696,7 @@ impl VaultEnclave {
             &header,
             &body_ciphertext,
         );
-        let sig = signing.sign(&sig_transcript).to_bytes();
+        let sig = sign_ristretto_schnorr(keys.signing_seed.as_array(), &sig_transcript)?;
 
         let body_ct_len =
             u32::try_from(body_ciphertext.len()).map_err(|_| VaultError::CorruptEnvelope)?;
@@ -681,10 +714,10 @@ impl VaultEnclave {
 
     /// Verifies and decrypts an end-to-end encrypted peer or group message.
     ///
-    /// - Strictly checks that `(sender_ed25519_public, sender_x25519_public)` matches an entry
+    /// - Strictly checks that `(sender_signing_public, sender_x25519_public)` matches an entry
     ///   in `allowed_senders` or our own unlocked identity before verifying or decrypting.
-    /// - Verifies the Ed25519 sender signature over the entire envelope before any X25519 DH
-    ///   or ChaCha20-Poly1305 decryption.
+    /// - Verifies the Ristretto255-BLAKE3 Schnorr sender signature over the entire envelope
+    ///   before any X25519 DH or ChaCha20-Poly1305 decryption.
     pub fn open_from_peer(
         &self,
         conversation_id: &str,
@@ -705,7 +738,7 @@ impl VaultEnclave {
             return Err(VaultError::CorruptEnvelope);
         }
 
-        let sender_ed_pk: [u8; 32] = bytes[5..37]
+        let sender_sig_pk: [u8; 32] = bytes[5..37]
             .try_into()
             .map_err(|_| VaultError::CorruptEnvelope)?;
         let sender_x_pk: [u8; 32] = bytes[37..69]
@@ -743,25 +776,23 @@ impl VaultEnclave {
             .try_into()
             .map_err(|_| VaultError::CorruptEnvelope)?;
 
-        // Bind Ed25519 and X25519 sender keys together to prevent key-misbinding attacks.
-        let local_ed_pk = SigningKey::from_bytes(keys.ed25519_seed.as_array())
-            .verifying_key()
-            .to_bytes();
+        // Bind Ristretto255 signing and X25519 sender keys together to prevent key-misbinding attacks.
+        let local_sig_pk = derive_schnorr_public(keys.signing_seed.as_array())?;
         let local_x_sk = StaticSecret::from(*keys.x25519_secret.as_array());
         let local_x_pk = X25519PublicKey::from(&local_x_sk).to_bytes();
 
-        let is_self = cteq(&sender_ed_pk, &local_ed_pk) & cteq(&sender_x_pk, &local_x_pk);
+        let is_self = cteq(&sender_sig_pk, &local_sig_pk) & cteq(&sender_x_pk, &local_x_pk);
         let mut sender_authorized = is_self;
         for candidate in allowed_senders {
-            let match_ed = cteq(&sender_ed_pk, &candidate.ed25519_public);
+            let match_sig = cteq(&sender_sig_pk, &candidate.signing_public);
             let match_x = cteq(&sender_x_pk, &candidate.x25519_public);
-            sender_authorized |= match_ed & match_x;
+            sender_authorized |= match_sig & match_x;
         }
         if !sender_authorized {
             return Err(VaultError::UnauthorizedSender);
         }
 
-        // Verify the Ed25519 signature over header + body before any X25519 DH or AEAD unwrap.
+        // Verify the Ristretto255-BLAKE3 signature over header + body before any X25519 DH or AEAD unwrap.
         let sig_transcript = compute_peer_sig_transcript(
             conversation_id,
             timestamp,
@@ -769,7 +800,7 @@ impl VaultEnclave {
             header,
             body_ciphertext,
         );
-        if !Self::verify(&sender_ed_pk, &sig_transcript, &sig_bytes) {
+        if !Self::verify(&sender_sig_pk, &sig_transcript, &sig_bytes) {
             return Err(VaultError::InvalidSignature);
         }
 
@@ -830,7 +861,7 @@ impl VaultEnclave {
             .map_err(|_| VaultError::CryptoFailed)?;
 
         Ok(OpenedPeerMessage {
-            sender_ed25519_public: sender_ed_pk,
+            sender_signing_public: sender_sig_pk,
             sender_x25519_public: sender_x_pk,
             plaintext,
         })
@@ -1026,6 +1057,90 @@ fn compute_peer_sig_transcript(
     out
 }
 
+fn derive_schnorr_scalar(seed: &[u8; 32]) -> Result<Scalar, VaultError> {
+    let mut hasher = blake3::Hasher::new_derive_key(SCHNORR_SK_CONTEXT);
+    hasher.update(seed);
+    let mut wide = [0u8; 64];
+    hasher.finalize_xof().fill(&mut wide);
+    let sk = Scalar::from_bytes_mod_order_wide(&wide);
+    securezero(&mut wide);
+    if cteq(&sk.to_bytes(), &[0u8; 32]) {
+        return Err(VaultError::CryptoFailed);
+    }
+    Ok(sk)
+}
+
+fn derive_schnorr_public(seed: &[u8; 32]) -> Result<[u8; 32], VaultError> {
+    let sk = derive_schnorr_scalar(seed)?;
+    let pk = (RISTRETTO_BASEPOINT_POINT * sk).compress().to_bytes();
+    if cteq(&pk, &[0u8; 32]) {
+        return Err(VaultError::CryptoFailed);
+    }
+    Ok(pk)
+}
+
+fn compute_schnorr_challenge(r_bytes: &[u8; 32], pk_bytes: &[u8; 32], message: &[u8]) -> Scalar {
+    let mut hasher = blake3::Hasher::new_derive_key(SCHNORR_CHALLENGE_CONTEXT);
+    hasher.update(r_bytes);
+    hasher.update(pk_bytes);
+    hasher.update(&(message.len() as u64).to_be_bytes());
+    hasher.update(message);
+    let mut wide = [0u8; 64];
+    hasher.finalize_xof().fill(&mut wide);
+    Scalar::from_bytes_mod_order_wide(&wide)
+}
+
+fn sign_ristretto_schnorr(seed: &[u8; 32], message: &[u8]) -> Result<[u8; 64], VaultError> {
+    let sk = derive_schnorr_scalar(seed)?;
+    let pk_bytes = (RISTRETTO_BASEPOINT_POINT * sk).compress().to_bytes();
+    if cteq(&pk_bytes, &[0u8; 32]) {
+        return Err(VaultError::CryptoFailed);
+    }
+
+    let nonce_prefix = SecretBytes::new(blake3::derive_key(SCHNORR_NONCE_KEY_CONTEXT, seed));
+    let mut aux_rand = [0u8; 32];
+    fill_random(&mut aux_rand)?;
+
+    let mut nonce_hasher = blake3::Hasher::new_derive_key(SCHNORR_NONCE_CONTEXT);
+    nonce_hasher.update(nonce_prefix.as_slice());
+    nonce_hasher.update(&aux_rand);
+    nonce_hasher.update(&pk_bytes);
+    nonce_hasher.update(&(message.len() as u64).to_be_bytes());
+    nonce_hasher.update(message);
+    let mut r_wide = [0u8; 64];
+    nonce_hasher.finalize_xof().fill(&mut r_wide);
+    securezero(&mut aux_rand);
+
+    let r = Scalar::from_bytes_mod_order_wide(&r_wide);
+    securezero(&mut r_wide);
+    if cteq(&r.to_bytes(), &[0u8; 32]) {
+        return Err(VaultError::CryptoFailed);
+    }
+
+    let r_bytes = (RISTRETTO_BASEPOINT_POINT * r).compress().to_bytes();
+    let c = compute_schnorr_challenge(&r_bytes, &pk_bytes, message);
+    let s = r + (c * sk);
+    let s_bytes = s.to_bytes();
+    if cteq(&r_bytes, &[0u8; 32]) || cteq(&s_bytes, &[0u8; 32]) {
+        return Err(VaultError::CryptoFailed);
+    }
+
+    let mut sig = [0u8; 64];
+    sig[0..32].copy_from_slice(&r_bytes);
+    sig[32..64].copy_from_slice(&s_bytes);
+    Ok(sig)
+}
+
+#[cfg(test)]
+pub(crate) fn test_schnorr_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    derive_schnorr_public(seed).expect("valid test schnorr public key")
+}
+
+#[cfg(test)]
+pub(crate) fn test_schnorr_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    sign_ristretto_schnorr(seed, message).expect("valid test schnorr signature")
+}
+
 fn fill_random(dest: &mut [u8]) -> Result<(), VaultError> {
     getrandom::fill(dest).map_err(|_| VaultError::RandomnessFailed)
 }
@@ -1168,10 +1283,10 @@ mod tests {
         assert!(totp.is_none());
         assert!(vault.is_unlocked());
 
-        let pubkey_before = vault.ed25519_public_key().expect("public key");
+        let pubkey_before = vault.signing_public_key().expect("public key");
         assert!(vault.handle_bus_message(Bus1Message::ZeroizeKeys));
         assert!(!vault.is_unlocked());
-        assert_eq!(vault.ed25519_public_key(), Err(VaultError::Locked));
+        assert_eq!(vault.signing_public_key(), Err(VaultError::Locked));
 
         let err = vault.unlock(&header, b"wrong password", None, None, 1_700_000_000);
         assert_eq!(err, Err(VaultError::InvalidPassphrase));
@@ -1182,7 +1297,7 @@ mod tests {
             .expect("unlock with valid passphrase");
         assert_eq!(vault.failed_attempts(), 0);
         assert_eq!(
-            vault.ed25519_public_key().expect("public key"),
+            vault.signing_public_key().expect("public key"),
             pubkey_before
         );
         assert!(!vault.handle_bus_message(Bus1Message::Shutdown));
@@ -1240,9 +1355,23 @@ mod tests {
 
         let msg = b"privacy is natural";
         let sig = alice.sign(msg).expect("sign");
-        let alice_ed = alice.ed25519_public_key().expect("ed pub");
-        assert!(VaultEnclave::verify(&alice_ed, msg, &sig));
-        assert!(!VaultEnclave::verify(&alice_ed, b"tampered", &sig));
+        let alice_sig = alice.signing_public_key().expect("signing pub");
+        let bob_sig = bob.signing_public_key().expect("bob signing pub");
+        assert!(VaultEnclave::verify(&alice_sig, msg, &sig));
+        assert!(!VaultEnclave::verify(&alice_sig, b"tampered", &sig));
+        assert!(!VaultEnclave::verify(&bob_sig, msg, &sig));
+
+        // Reject tampered R, tampered s, identity public key, and non-canonical scalar.
+        let mut bad_r = sig;
+        bad_r[0] ^= 0x01;
+        assert!(!VaultEnclave::verify(&alice_sig, msg, &bad_r));
+        let mut bad_s = sig;
+        bad_s[32] ^= 0x01;
+        assert!(!VaultEnclave::verify(&alice_sig, msg, &bad_s));
+        assert!(!VaultEnclave::verify(&[0u8; 32], msg, &sig));
+        let mut non_canonical = sig;
+        non_canonical[32..64].copy_from_slice(&[0xFFu8; 32]);
+        assert!(!VaultEnclave::verify(&alice_sig, msg, &non_canonical));
 
         let alice_x = alice.x25519_public_key().expect("alice x");
         let bob_x = bob.x25519_public_key().expect("bob x");
@@ -1290,13 +1419,13 @@ mod tests {
         mallory.create(b"mallory", None, false).unwrap();
 
         let alice_id = PeerIdentity {
-            ed25519_public: alice.ed25519_public_key().unwrap(),
+            signing_public: alice.signing_public_key().unwrap(),
             x25519_public: alice.x25519_public_key().unwrap(),
         };
         let bob_x = bob.x25519_public_key().unwrap();
         let soren_x = soren.x25519_public_key().unwrap();
         let mallory_id = PeerIdentity {
-            ed25519_public: mallory.ed25519_public_key().unwrap(),
+            signing_public: mallory.signing_public_key().unwrap(),
             x25519_public: mallory.x25519_public_key().unwrap(),
         };
 
@@ -1322,7 +1451,7 @@ mod tests {
                 .open_from_peer("grp1", ts, &sealed1, &[alice_id])
                 .expect("authorized reader decrypts");
             assert_eq!(opened.plaintext, secret_text);
-            assert_eq!(opened.sender_ed25519_public, alice_id.ed25519_public);
+            assert_eq!(opened.sender_signing_public, alice_id.signing_public);
             assert_eq!(opened.sender_x25519_public, alice_id.x25519_public);
         }
 
@@ -1334,7 +1463,7 @@ mod tests {
 
         // Unauthorized sender / identity-misbinding rejected before DH/AEAD.
         let mismatched_id = PeerIdentity {
-            ed25519_public: alice_id.ed25519_public,
+            signing_public: alice_id.signing_public,
             x25519_public: mallory_id.x25519_public,
         };
         assert_eq!(

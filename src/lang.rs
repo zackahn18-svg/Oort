@@ -221,13 +221,13 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Zh, TextKey::Pillar3Title) => "独立、非国家主导的工具",
 
         (Language::En, TextKey::Pillar3Body) => {
-            "Built strictly on BLAKE3, Argon2id, ChaCha20-Poly1305, Ed25519, X25519, and I2P."
+            "Built strictly on BLAKE3, Argon2id, ChaCha20-Poly1305, Ristretto255, X25519, and I2P."
         }
         (Language::Es, TextKey::Pillar3Body) => {
-            "Construido sobre BLAKE3, Argon2id, ChaCha20-Poly1305, Ed25519, X25519 e I2P."
+            "Construido sobre BLAKE3, Argon2id, ChaCha20-Poly1305, Ristretto255, X25519 e I2P."
         }
         (Language::Zh, TextKey::Pillar3Body) => {
-            "严格采用 BLAKE3、Argon2id、ChaCha20-Poly1305、Ed25519、X25519 与 I2P。"
+            "严格采用 BLAKE3、Argon2id、ChaCha20-Poly1305、Ristretto255、X25519 与 I2P。"
         }
 
         (Language::En, TextKey::Pillar4Title) => "Pure software, zero noise",

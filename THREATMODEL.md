@@ -1,0 +1,48 @@
+# Oort Threat Model
+
+This file explains, in plain words, what Oort protects, what it relies on, and what it cannot stop.
+
+## What Oort Protects
+- Your messages.
+- Your contact list (nicknames, addresses, and routing choices).
+- Your local identity keys.
+- Who you talk to (hidden from regular network observers when routed through `i2pd` or Tor).
+
+## Crypto Inside Oort's Own Code
+Oort's own protocol uses only these tools:
+- **BLAKE3** for hashing, message IDs, key derivation, safety numbers, and offline TOTP codes.
+- **Argon2id** for unlocking your vault from your passphrase (getting slower after wrong guesses).
+- **ChaCha20-Poly1305** for encrypting messages and contacts on disk and over the network.
+- **Ristretto255 + BLAKE3 Schnorr** for signing invites, group additions, and messages.
+- **X25519** for key exchange between friends (with a fresh temporary key for every message).
+
+Oort's own protocol does not use SHA-2 or AES.
+
+## What the Network Layer Uses
+Oort sends encrypted traffic through external overlay routers:
+- **I2P (`i2pd`)** by default.
+- **Tor** as an optional route.
+
+Those external routers use SHA-256 and AES internally to move packets across their own networks. Oort does not control that math.
+
+Inside `src/transport.rs`, Oort also has one small, separate SHA-256 helper (`i2p_addr_sha256`). Its only job is turning I2P's full destination format into short `.b32.i2p` addresses so Oort can match senders to your contacts. It is never used for passwords, keys, signatures, or message encryption.
+
+## What Oort Defends Against
+- **People watching your network:** Message contents are encrypted before leaving your device, and every wire packet is padded to the same fixed size (16,640 bytes) so observers cannot tell message lengths or packet types apart. Traffic goes through `i2pd` (or Tor) with fail-closed blocking so clearnet addresses and DNS lookups are refused.
+- **Strangers sending fake or unwanted packets:** Peers must be on your list, invites and group additions must carry a valid signature, and `Delivered` is only sent after `sync.rs` checks and stores the message.
+- **Tampered or old replayed messages:** Altered messages fail signature checks. Duplicate message IDs are ignored, and messages older than 30 days or more than 10 minutes in the future are rejected.
+- **Someone reading your drive while Oort is locked:** Both messages and contacts are saved encrypted inside `oort.sqlite` with `0600` file permissions on Unix/macOS.
+- **Basic tampering while Oort is running:** Bus 0 checks Oort's own environment variables, debugger flag, and executable hash. On an alert it stops the vault worker, wipes keys from RAM, freezes networking, and asks you before deleting any file. If the wipe could not be confirmed, the warning tells you honestly.
+
+## What Oort Cannot Stop
+- **Malware or an attacker already on your computer** while the vault is unlocked (they can read your screen, keystrokes, or memory).
+- **Someone watching both ends of the network at the same time** (both your connection and your friend's connection) to guess who is talking from timing and packet flow.
+- **A weak or stolen passphrase**, or losing your passphrase (there is no server or password reset).
+- **A friend copying or taking a photo of messages** after they receive them.
+- **Compromised hardware, firmware, or operating system.**
+
+## What You Should Do
+- Use a long, unique passphrase.
+- Check the 16-emoji code or 60-digit safety number with each friend using a second way you already trust.
+- Keep your device and `i2pd` / Tor router updated.
+- Remember that Oort never deletes your files without your confirmation.

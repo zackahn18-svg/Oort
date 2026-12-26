@@ -1692,7 +1692,7 @@ fn i2p_base64_value(byte: u8) -> Result<u8, TransportError> {
 /// Strictly for external I2P `.b32.i2p` wire-address derivation per the I2P addressing
 /// specification (`base32(SHA-256(raw_destination)) + ".b32.i2p"`).
 /// Never use this helper for Oort cryptography (which uses BLAKE3, Argon2id,
-/// ChaCha20-Poly1305, Ed25519, and X25519 exclusively).
+/// ChaCha20-Poly1305, Ristretto255, and X25519 exclusively).
 fn i2p_addr_sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98,
@@ -2695,7 +2695,7 @@ mod tests {
             "dm-peer",
             [PeerEndpoint {
                 destination: TEST_PEER_B32.to_owned(),
-                ed25519_public: [1u8; 32],
+                signing_public: [1u8; 32],
                 x25519_public: [2u8; 32],
                 route_override: None,
             }],
