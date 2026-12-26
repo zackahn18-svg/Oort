@@ -175,21 +175,21 @@ impl SceneUniforms {
         let right = forward.cross(Vec3::Y).normalize_or(Vec3::X);
         let up = right.cross(forward).normalize_or(Vec3::Y);
 
-        let proj = Mat4::perspective_rh(fov_y, safe_aspect, 0.25, 110.0);
-        let view = Mat4::look_at_rh(pos, target, Vec3::Y);
+        let proj = mat4_perspective_rh(fov_y, safe_aspect, 0.25, 110.0);
+        let view = mat4_look_at_rh(pos, target, Vec3::Y);
         let view_proj = proj * view;
 
         let refl_pos = Vec3::new(pos.x, -pos.y, pos.z);
         let refl_target = Vec3::new(target.x, -target.y, target.z);
-        let refl_view = Mat4::look_at_rh(refl_pos, refl_target, Vec3::NEG_Y);
+        let refl_view = mat4_look_at_rh(refl_pos, refl_target, Vec3::NEG_Y);
         let refl_view_proj = proj * refl_view;
 
         // Directional moonlight shadow frustum framing the river bend, mangroves, and stilt house.
         let moon_dir = Vec3::new(-0.42, 0.38, -0.82).normalize();
         let shadow_center = Vec3::new(1.5, 1.5, -11.5);
         let shadow_eye = shadow_center + moon_dir * 32.0;
-        let light_view = Mat4::look_at_rh(shadow_eye, shadow_center, Vec3::Y);
-        let light_proj = Mat4::orthographic_rh(-22.0, 22.0, -22.0, 22.0, 1.0, 75.0);
+        let light_view = mat4_look_at_rh(shadow_eye, shadow_center, Vec3::Y);
+        let light_proj = mat4_orthographic_rh(-22.0, 22.0, -22.0, 22.0, 1.0, 75.0);
         let light_view_proj = light_proj * light_view;
 
         Self {
@@ -205,6 +205,46 @@ impl SceneUniforms {
             fog_params: [0.026, 0.56, 0.44, 1.08],
         }
     }
+}
+
+fn mat4_perspective_rh(fov_y_radians: f32, aspect_ratio: f32, z_near: f32, z_far: f32) -> Mat4 {
+    let f = 1.0 / (fov_y_radians * 0.5).tan();
+    let inv = 1.0 / (z_near - z_far);
+    Mat4::from_cols_array_2d(&[
+        [f / aspect_ratio, 0.0, 0.0, 0.0],
+        [0.0, f, 0.0, 0.0],
+        [0.0, 0.0, z_far * inv, -1.0],
+        [0.0, 0.0, (z_far * z_near) * inv, 0.0],
+    ])
+}
+
+fn mat4_look_at_rh(eye: Vec3, center: Vec3, up: Vec3) -> Mat4 {
+    let f = (center - eye).normalize_or(Vec3::NEG_Z);
+    let s = f.cross(up).normalize_or(Vec3::X);
+    let u = s.cross(f);
+    Mat4::from_cols_array_2d(&[
+        [s.x, u.x, -f.x, 0.0],
+        [s.y, u.y, -f.y, 0.0],
+        [s.z, u.z, -f.z, 0.0],
+        [-s.dot(eye), -u.dot(eye), f.dot(eye), 1.0],
+    ])
+}
+
+fn mat4_orthographic_rh(left: f32, right: f32, bottom: f32, top: f32, near: f32, far: f32) -> Mat4 {
+    let rcp_w = 1.0 / (right - left);
+    let rcp_h = 1.0 / (top - bottom);
+    let rcp_d = 1.0 / (near - far);
+    Mat4::from_cols_array_2d(&[
+        [2.0 * rcp_w, 0.0, 0.0, 0.0],
+        [0.0, 2.0 * rcp_h, 0.0, 0.0],
+        [0.0, 0.0, rcp_d, 0.0],
+        [
+            -(left + right) * rcp_w,
+            -(bottom + top) * rcp_h,
+            near * rcp_d,
+            1.0,
+        ],
+    ])
 }
 
 const COMMON_WGSL: &str = r#"
@@ -2287,5 +2327,17 @@ mod tests {
         assert!((r.cam_up[1] + u.cam_up[1]).abs() < 1e-5);
         assert_eq!(r.params[2], 1.0);
         assert_eq!(u.params[2], 0.0);
+
+        let vp = Mat4::from_cols_array_2d(&u.view_proj);
+        let target_ndc = vp.project_point3(Vec3::new(3.0, 2.1, -13.0));
+        assert!(target_ndc.x.abs() < 1e-4);
+        assert!(target_ndc.y.abs() < 1e-4);
+        assert!(target_ndc.z > 0.0 && target_ndc.z < 1.0);
+
+        let lvp = Mat4::from_cols_array_2d(&u.light_view_proj);
+        let shadow_ndc = lvp.project_point3(Vec3::new(1.5, 1.5, -11.5));
+        assert!(shadow_ndc.x.abs() < 1e-4);
+        assert!(shadow_ndc.y.abs() < 1e-4);
+        assert!(shadow_ndc.z > 0.0 && shadow_ndc.z < 1.0);
     }
 }

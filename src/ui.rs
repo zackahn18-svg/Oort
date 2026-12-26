@@ -474,7 +474,7 @@ impl ChatUi {
             .corner_radius(egui::CornerRadius::same(18))
             .inner_margin(egui::Margin::symmetric(24, 22));
 
-        egui::Modal::new(egui::Id::new("oorttampermodal"))
+        egui::Modal::new(egui::Id::unique("oorttampermodal"))
             .backdrop_color(egui::Color32::from_black_alpha(150))
             .frame(modal_frame)
             .show(ctx, |ui| {
