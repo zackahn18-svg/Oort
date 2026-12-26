@@ -18,12 +18,11 @@ Oort's own protocol uses only these tools:
 
 Oort's own protocol does not use SHA-2 or AES.
 
-## What the Network Layer Uses
-Oort sends encrypted traffic through external overlay routers:
-- **I2P (`i2pd`)** by default.
-- **Tor** as an optional route.
-
-Those external routers use SHA-256 and AES internally to move packets across their own networks. Oort does not control that math.
+## What Oort Does Not Control
+Oort's own crypto rules only apply to Oort's own code and protocol. They do not apply to things you own or run outside Oort:
+- **Your laptop, phone, and operating system** (CPU, firmware, disk encryption, and OS libraries).
+- **Optional hardware security keys (like FIDO2 keys)**, which usually use P-256 and HMAC-SHA-256 inside the key's chip.
+- **External overlay routers** — **I2P (`i2pd`)** by default, or **Tor** as an optional route — which use SHA-256 and AES internally to move packets across their own networks.
 
 Inside `src/transport.rs`, Oort also has one small, separate SHA-256 helper (`i2p_addr_sha256`). Its only job is turning I2P's full destination format into short `.b32.i2p` addresses so Oort can match senders to your contacts. It is never used for passwords, keys, signatures, or message encryption.
 
