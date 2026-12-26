@@ -1657,7 +1657,7 @@ fn clean_optional_field(input: Option<String>) -> Option<String> {
     })
 }
 
-fn validate_conversation_id(conversation_id: &str) -> Result<&[u8], SyncError> {
+pub(crate) fn validate_conversation_id(conversation_id: &str) -> Result<&[u8], SyncError> {
     let bytes = conversation_id.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_CONVERSATION_ID_LEN {
         return Err(SyncError::MalformedWirePacket(

@@ -9,6 +9,7 @@ use curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT;
 use curve25519_dalek::ristretto::{CompressedRistretto, RistrettoPoint};
 use curve25519_dalek::scalar::Scalar;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,20 @@ const MAX_CONVERSATION_ID_LEN: usize = 128;
 const TOTP_STEP_SECS: u64 = 30;
 const BASE_BUNDLE_LEN: usize = 96;
 const TOTP_BUNDLE_LEN: usize = 128;
+
+const RATCHET_INIT_LO2HI_CONTEXT: &str = "oort.ratchet.init.lo2hi.v1";
+const RATCHET_INIT_HI2LO_CONTEXT: &str = "oort.ratchet.init.hi2lo.v1";
+const RATCHET_CHAIN_STEP_CONTEXT: &str = "oort.ratchet.chain.step.v1";
+const RATCHET_MSG_KEY_CONTEXT: &str = "oort.ratchet.msg.key.v1";
+const RATCHET_MSG_NONCE_CONTEXT: &str = "oort.ratchet.msg.nonce.v1";
+const RATCHET_DH_MIX_CONTEXT: &str = "oort.ratchet.dh.mix.v1";
+const RATCHET_AAD_CONTEXT: &[u8] = b"oort.ratchet.aad.v1";
+const RATCHET_MAGIC: [u8; 4] = *b"ORAT";
+const RATCHET_VERSION: u8 = 1;
+const RATCHET_HEADER_LEN: usize = 4 + 1 + 4 + 4 + 4 + 32 + 32; // 81 bytes
+pub const MAX_RATCHET_SKIPPED_KEYS: usize = 64;
+const MAX_LOCAL_DH_HISTORY: usize = 4;
+const MAX_CONSUMED_RATCHET_KEYS: usize = 256;
 
 /// Progressive Argon2id memory-hardening tarpit policy.
 /// Base cost stays lightweight for 8 GB laptops and scales on consecutive failures.
@@ -153,6 +168,10 @@ pub enum VaultError {
     UnauthorizedSender,
     InvalidSignature,
     NotARecipient,
+    RatchetNotInitialized,
+    RatchetReplay,
+    RatchetSkippedLimit,
+    RatchetEpochInvalid,
     RandomnessFailed,
     KdfFailed,
     CryptoFailed,
@@ -178,6 +197,10 @@ impl fmt::Display for VaultError {
                 )
             }
             Self::NotARecipient => write!(f, "local vault is not a recipient of this message"),
+            Self::RatchetNotInitialized => write!(f, "peer ratchet session is not initialized"),
+            Self::RatchetReplay => write!(f, "replayed or out-of-window ratchet message"),
+            Self::RatchetSkippedLimit => write!(f, "ratchet skipped-key limit exceeded"),
+            Self::RatchetEpochInvalid => write!(f, "invalid ratchet DH epoch"),
             Self::RandomnessFailed => write!(f, "OS cryptographic randomness unavailable"),
             Self::KdfFailed => write!(f, "Argon2id key derivation failed"),
             Self::CryptoFailed => write!(f, "authenticated encryption failed"),
@@ -194,11 +217,104 @@ struct UnlockedKeys {
     totp_secret: Option<SecretBytes<32>>,
 }
 
+struct PeerRatchetState {
+    peer_signing_public: [u8; 32],
+    peer_x25519_public: [u8; 32],
+    send_chain: SecretBytes<32>,
+    recv_chain: SecretBytes<32>,
+    send_epoch: u32,
+    recv_epoch: u32,
+    send_n: u32,
+    recv_n: u32,
+    prev_send_n: u32,
+    /// Recent local ephemeral X25519 `(public, secret)` pairs, most recent last.
+    local_dh_keys: Vec<([u8; 32], SecretBytes<32>)>,
+    peer_dh_pk: Option<[u8; 32]>,
+    peer_dh_dirty: bool,
+    last_target_dh_pk: [u8; 32],
+    /// Skipped out-of-order message keys `(key, nonce)` keyed by `(dh_epoch, msg_num)`.
+    skipped_keys: HashMap<(u32, u32), (SecretBytes<32>, [u8; 12])>,
+    /// Bounded replay tracker for already-consumed `(dh_epoch, msg_num)` pairs.
+    consumed_keys: HashSet<(u32, u32)>,
+}
+
+impl PeerRatchetState {
+    fn zeroize_all(&mut self) {
+        self.send_chain.zeroize();
+        self.recv_chain.zeroize();
+        for (pk, sk) in &mut self.local_dh_keys {
+            securezero(pk);
+            sk.zeroize();
+        }
+        self.local_dh_keys.clear();
+        for (key, nonce) in self.skipped_keys.values_mut() {
+            key.zeroize();
+            securezero(nonce);
+        }
+        self.skipped_keys.clear();
+        self.consumed_keys.clear();
+        self.peer_dh_pk = None;
+        self.peer_dh_dirty = false;
+        securezero(&mut self.last_target_dh_pk);
+    }
+
+    fn record_consumed(&mut self, epoch: u32, msg_num: u32) {
+        if self.consumed_keys.len() >= MAX_CONSUMED_RATCHET_KEYS {
+            if let Some(&oldest) = self.consumed_keys.iter().min() {
+                self.consumed_keys.remove(&oldest);
+            }
+        }
+        self.consumed_keys.insert((epoch, msg_num));
+    }
+
+    fn push_local_dh(&mut self, pk: [u8; 32], sk: SecretBytes<32>) {
+        self.local_dh_keys.push((pk, sk));
+        while self.local_dh_keys.len() > MAX_LOCAL_DH_HISTORY {
+            let (mut old_pk, mut old_sk) = self.local_dh_keys.remove(0);
+            securezero(&mut old_pk);
+            old_sk.zeroize();
+        }
+    }
+
+    fn current_local_dh_pk(&self) -> Result<[u8; 32], VaultError> {
+        self.local_dh_keys
+            .last()
+            .map(|(pk, _)| *pk)
+            .ok_or(VaultError::RatchetNotInitialized)
+    }
+
+    fn find_local_dh_sk(&self, pk: &[u8; 32]) -> Option<StaticSecret> {
+        for (cand_pk, cand_sk) in &self.local_dh_keys {
+            if cteq(cand_pk, pk) {
+                return Some(StaticSecret::from(*cand_sk.as_array()));
+            }
+        }
+        None
+    }
+
+    fn verify_peer_identity(&self, peer: &PeerIdentity) -> Result<(), VaultError> {
+        if cteq(&self.peer_signing_public, &peer.signing_public)
+            && cteq(&self.peer_x25519_public, &peer.x25519_public)
+        {
+            Ok(())
+        } else {
+            Err(VaultError::UnauthorizedSender)
+        }
+    }
+}
+
+impl Drop for PeerRatchetState {
+    fn drop(&mut self) {
+        self.zeroize_all();
+    }
+}
+
 /// Bus 1 — Offline Vault & Key Enclave.
 /// Holds unlocked Ristretto255, X25519, and ChaCha20-Poly1305 keys strictly in RAM
 /// and zeroizes them deterministically via `fastops::securezero` on lock or drop.
 pub struct VaultEnclave {
     keys: Option<UnlockedKeys>,
+    peer_ratchets: HashMap<String, PeerRatchetState>,
     failed_attempts: u32,
     tarpit: TarpitPolicy,
 }
@@ -213,6 +329,7 @@ impl VaultEnclave {
     pub fn new(tarpit: TarpitPolicy) -> Self {
         Self {
             keys: None,
+            peer_ratchets: HashMap::new(),
             failed_attempts: 0,
             tarpit,
         }
@@ -226,9 +343,13 @@ impl VaultEnclave {
         self.failed_attempts
     }
 
-    /// Immediately drops and deterministically wipes all unlocked keys from RAM.
+    /// Immediately drops and deterministically wipes all unlocked keys and ratchet states from RAM.
     pub fn zeroize_all(&mut self) {
         self.keys = None;
+        for state in self.peer_ratchets.values_mut() {
+            state.zeroize_all();
+        }
+        self.peer_ratchets.clear();
     }
 
     /// Alias for locking the enclave and wiping RAM keys.
@@ -464,7 +585,8 @@ impl VaultEnclave {
     }
 
     /// Signs `message` using a Ristretto255 + BLAKE3 Schnorr signature (zero SHA-2).
-    pub fn sign(&self, message: &[u8]) -> Result<[u8; 64], VaultError> {
+    /// Restricted to `pub(crate)` so external compartments cannot request arbitrary-byte signatures.
+    pub(crate) fn sign(&self, message: &[u8]) -> Result<[u8; 64], VaultError> {
         let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
         sign_ristretto_schnorr(keys.signing_seed.as_array(), message)
     }
@@ -867,6 +989,374 @@ impl VaultEnclave {
         })
     }
 
+    /// Initializes a glare-free decoupled directional X25519 + BLAKE3 Double Ratchet
+    /// session for `peer_id` using the static X25519 key agreement as the initial root seed.
+    /// Each direction starts with an independent chain key and advances with ephemeral DH
+    /// ratcheting on every round trip.
+    pub fn init_peer_ratchet(
+        &mut self,
+        peer_id: &str,
+        peer: &PeerIdentity,
+    ) -> Result<(), VaultError> {
+        let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
+        if peer_id.is_empty()
+            || cteq(&peer.signing_public, &[0u8; 32])
+            || cteq(&peer.x25519_public, &[0u8; 32])
+        {
+            return Err(VaultError::InvalidPeerKey);
+        }
+
+        let local_x_sk = StaticSecret::from(*keys.x25519_secret.as_array());
+        let local_x_pk = X25519PublicKey::from(&local_x_sk).to_bytes();
+        if cteq(&local_x_pk, &peer.x25519_public) {
+            return Err(VaultError::InvalidPeerKey);
+        }
+
+        let initial_dh = local_x_sk.diffie_hellman(&X25519PublicKey::from(peer.x25519_public));
+        if cteq(initial_dh.as_bytes(), &[0u8; 32]) {
+            return Err(VaultError::InvalidPeerKey);
+        }
+
+        let is_lo = local_x_pk < peer.x25519_public;
+        let (lo_pk, hi_pk) = if is_lo {
+            (&local_x_pk, &peer.x25519_public)
+        } else {
+            (&peer.x25519_public, &local_x_pk)
+        };
+
+        let mut kdf_in = [0u8; 96];
+        kdf_in[0..32].copy_from_slice(initial_dh.as_bytes());
+        kdf_in[32..64].copy_from_slice(lo_pk);
+        kdf_in[64..96].copy_from_slice(hi_pk);
+
+        let mut raw_lo2hi = blake3::derive_key(RATCHET_INIT_LO2HI_CONTEXT, &kdf_in);
+        let mut raw_hi2lo = blake3::derive_key(RATCHET_INIT_HI2LO_CONTEXT, &kdf_in);
+        securezero(&mut kdf_in);
+
+        let (send_chain, recv_chain) = if is_lo {
+            (SecretBytes::new(raw_lo2hi), SecretBytes::new(raw_hi2lo))
+        } else {
+            (SecretBytes::new(raw_hi2lo), SecretBytes::new(raw_lo2hi))
+        };
+        securezero(&mut raw_lo2hi);
+        securezero(&mut raw_hi2lo);
+
+        let mut eph_seed = [0u8; 32];
+        fill_random(&mut eph_seed)?;
+        let eph_sk = StaticSecret::from(eph_seed);
+        let eph_pk = X25519PublicKey::from(&eph_sk).to_bytes();
+        let eph_secret = SecretBytes::new(eph_seed);
+        securezero(&mut eph_seed);
+
+        let mut state = PeerRatchetState {
+            peer_signing_public: peer.signing_public,
+            peer_x25519_public: peer.x25519_public,
+            send_chain,
+            recv_chain,
+            send_epoch: 0,
+            recv_epoch: 0,
+            send_n: 0,
+            recv_n: 0,
+            prev_send_n: 0,
+            local_dh_keys: Vec::with_capacity(MAX_LOCAL_DH_HISTORY),
+            peer_dh_pk: None,
+            peer_dh_dirty: false,
+            last_target_dh_pk: [0u8; 32],
+            skipped_keys: HashMap::new(),
+            consumed_keys: HashSet::new(),
+        };
+        state.push_local_dh(eph_pk, eph_secret);
+
+        if let Some(mut old) = self.peer_ratchets.insert(peer_id.to_owned(), state) {
+            old.zeroize_all();
+        }
+        Ok(())
+    }
+
+    fn ensure_peer_ratchet(
+        &mut self,
+        peer_id: &str,
+        peer: &PeerIdentity,
+    ) -> Result<&mut PeerRatchetState, VaultError> {
+        if !self.peer_ratchets.contains_key(peer_id) {
+            self.init_peer_ratchet(peer_id, peer)?;
+        }
+        let state = self
+            .peer_ratchets
+            .get_mut(peer_id)
+            .ok_or(VaultError::RatchetNotInitialized)?;
+        state.verify_peer_identity(peer)?;
+        Ok(state)
+    }
+
+    /// Encrypts a 1:1 message using the peer's forward-secret X25519 + BLAKE3 Double Ratchet.
+    /// Advances the sending chain key after every message and wipes previous message keys
+    /// immediately so future compromise cannot decrypt past messages.
+    pub fn ratchet_encrypt(
+        &mut self,
+        peer_id: &str,
+        peer: &PeerIdentity,
+        conversation_id: &str,
+        timestamp: i64,
+        plaintext: &[u8],
+    ) -> Result<SealedPeerMessage, VaultError> {
+        if self.keys.is_none() {
+            return Err(VaultError::Locked);
+        }
+        if conversation_id.is_empty() || conversation_id.len() > MAX_CONVERSATION_ID_LEN {
+            return Err(VaultError::CorruptEnvelope);
+        }
+
+        let state = self.ensure_peer_ratchet(peer_id, peer)?;
+
+        if state.peer_dh_dirty
+            && let Some(target_pk) = state.peer_dh_pk
+        {
+            let next_epoch = state
+                .send_epoch
+                .checked_add(1)
+                .ok_or(VaultError::RatchetEpochInvalid)?;
+
+            let mut eph_seed = [0u8; 32];
+            fill_random(&mut eph_seed)?;
+            let new_dh_sk = StaticSecret::from(eph_seed);
+            let new_dh_secret = SecretBytes::new(eph_seed);
+            securezero(&mut eph_seed);
+            let new_dh_pk = X25519PublicKey::from(&new_dh_sk).to_bytes();
+            let dh_shared = new_dh_sk.diffie_hellman(&X25519PublicKey::from(target_pk));
+            let new_send_chain = ratchet_dh_mix(
+                &state.send_chain,
+                dh_shared.as_bytes(),
+                &new_dh_pk,
+                &target_pk,
+            )?;
+
+            state.prev_send_n = state.send_n;
+            state.send_epoch = next_epoch;
+            state.send_n = 0;
+            state.send_chain = new_send_chain;
+            state.last_target_dh_pk = target_pk;
+            state.peer_dh_dirty = false;
+            state.push_local_dh(new_dh_pk, new_dh_secret);
+        }
+
+        let sender_dh_pk = state.current_local_dh_pk()?;
+        let (next_chain, msg_key, nonce) = ratchet_chain_step(&state.send_chain, state.send_n);
+        let header = encode_ratchet_header(
+            state.send_epoch,
+            state.send_n,
+            state.prev_send_n,
+            &sender_dh_pk,
+            &state.last_target_dh_pk,
+        );
+        let aad = ratchet_aad(conversation_id, timestamp, &header);
+
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(msg_key.as_slice()));
+        let body_ct = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+            .map_err(|_| VaultError::CryptoFailed)?;
+
+        let next_n = state
+            .send_n
+            .checked_add(1)
+            .ok_or(VaultError::RatchetSkippedLimit)?;
+        state.send_chain = next_chain;
+        state.send_n = next_n;
+
+        let mut ciphertext = Vec::with_capacity(RATCHET_HEADER_LEN + body_ct.len());
+        ciphertext.extend_from_slice(&header);
+        ciphertext.extend_from_slice(&body_ct);
+
+        Ok(SealedPeerMessage { nonce, ciphertext })
+    }
+
+    /// Decrypts a 1:1 message using the peer's forward-secret X25519 + BLAKE3 Double Ratchet.
+    /// Supports bounded out-of-order delivery via `skipped_keys`, rejects replays, and guarantees
+    /// zero ratchet state mutation if decryption or authentication fails.
+    pub fn ratchet_decrypt(
+        &mut self,
+        peer_id: &str,
+        peer: &PeerIdentity,
+        conversation_id: &str,
+        timestamp: i64,
+        sealed: &SealedPeerMessage,
+    ) -> Result<Vec<u8>, VaultError> {
+        if self.keys.is_none() {
+            return Err(VaultError::Locked);
+        }
+        if conversation_id.is_empty() || conversation_id.len() > MAX_CONVERSATION_ID_LEN {
+            return Err(VaultError::CorruptEnvelope);
+        }
+        if sealed.ciphertext.len() < RATCHET_HEADER_LEN + 16 {
+            return Err(VaultError::CorruptEnvelope);
+        }
+
+        let header = &sealed.ciphertext[..RATCHET_HEADER_LEN];
+        let body_ct = &sealed.ciphertext[RATCHET_HEADER_LEN..];
+        let (dh_epoch, msg_num, prev_chain_len, sender_dh_pk, target_dh_pk) =
+            decode_ratchet_header(header)?;
+        let aad = ratchet_aad(conversation_id, timestamp, header);
+
+        let state = self.ensure_peer_ratchet(peer_id, peer)?;
+
+        if state.consumed_keys.contains(&(dh_epoch, msg_num)) {
+            return Err(VaultError::RatchetReplay);
+        }
+
+        // Case A: Out-of-order message whose key was previously staged in skipped_keys.
+        if let Some((skipped_key, skipped_nonce)) = state.skipped_keys.get(&(dh_epoch, msg_num)) {
+            if !cteq(skipped_nonce, &sealed.nonce) {
+                return Err(VaultError::CryptoFailed);
+            }
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(skipped_key.as_slice()));
+            let plaintext = cipher
+                .decrypt(
+                    Nonce::from_slice(&sealed.nonce),
+                    Payload {
+                        msg: body_ct,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::CryptoFailed)?;
+            if let Some((mut used_key, mut used_nonce)) =
+                state.skipped_keys.remove(&(dh_epoch, msg_num))
+            {
+                used_key.zeroize();
+                securezero(&mut used_nonce);
+            }
+            state.record_consumed(dh_epoch, msg_num);
+            return Ok(plaintext);
+        }
+
+        // Case B: Same receiving DH epoch.
+        if dh_epoch == state.recv_epoch {
+            if msg_num < state.recv_n {
+                return Err(VaultError::RatchetReplay);
+            }
+            let skip_count = (msg_num - state.recv_n) as usize;
+            if skip_count > MAX_RATCHET_SKIPPED_KEYS {
+                return Err(VaultError::RatchetSkippedLimit);
+            }
+
+            let mut cur_chain = SecretBytes::new(*state.recv_chain.as_array());
+            let mut staged_skipped: Vec<((u32, u32), (SecretBytes<32>, [u8; 12]))> =
+                Vec::with_capacity(skip_count);
+            for idx in state.recv_n..msg_num {
+                let (next_chain, mk, nonce) = ratchet_chain_step(&cur_chain, idx);
+                cur_chain = next_chain;
+                staged_skipped.push(((dh_epoch, idx), (mk, nonce)));
+            }
+
+            let (next_chain, target_key, target_nonce) = ratchet_chain_step(&cur_chain, msg_num);
+            if !cteq(&target_nonce, &sealed.nonce) {
+                return Err(VaultError::CryptoFailed);
+            }
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(target_key.as_slice()));
+            let plaintext = cipher
+                .decrypt(
+                    Nonce::from_slice(&sealed.nonce),
+                    Payload {
+                        msg: body_ct,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::CryptoFailed)?;
+
+            state.recv_chain = next_chain;
+            state.recv_n = msg_num.saturating_add(1);
+            for ((ep, n), (mk, nonce)) in staged_skipped {
+                insert_skipped_key(&mut state.skipped_keys, ep, n, mk, nonce);
+            }
+            state.record_consumed(dh_epoch, msg_num);
+            if !cteq(&sender_dh_pk, &[0u8; 32])
+                && state
+                    .peer_dh_pk
+                    .map(|p| !cteq(&p, &sender_dh_pk))
+                    .unwrap_or(true)
+            {
+                state.peer_dh_pk = Some(sender_dh_pk);
+                state.peer_dh_dirty = true;
+            }
+            return Ok(plaintext);
+        }
+
+        // Case C: Next DH epoch (post-compromise X25519 DH ratchet step).
+        if dh_epoch == state.recv_epoch.saturating_add(1) && dh_epoch != state.recv_epoch {
+            if cteq(&sender_dh_pk, &[0u8; 32]) {
+                return Err(VaultError::InvalidPeerKey);
+            }
+            let local_dh_sk = state
+                .find_local_dh_sk(&target_dh_pk)
+                .ok_or(VaultError::RatchetEpochInvalid)?;
+            let old_skip = prev_chain_len.saturating_sub(state.recv_n) as usize;
+            let new_skip = msg_num as usize;
+            if old_skip.saturating_add(new_skip) > MAX_RATCHET_SKIPPED_KEYS {
+                return Err(VaultError::RatchetSkippedLimit);
+            }
+
+            let mut cur_old_chain = SecretBytes::new(*state.recv_chain.as_array());
+            let mut staged_skipped: Vec<((u32, u32), (SecretBytes<32>, [u8; 12]))> =
+                Vec::with_capacity(old_skip.saturating_add(new_skip));
+            for idx in state.recv_n..prev_chain_len {
+                let (next_chain, mk, nonce) = ratchet_chain_step(&cur_old_chain, idx);
+                cur_old_chain = next_chain;
+                staged_skipped.push(((state.recv_epoch, idx), (mk, nonce)));
+            }
+
+            let dh_shared = local_dh_sk.diffie_hellman(&X25519PublicKey::from(sender_dh_pk));
+            let mut cur_new_chain = ratchet_dh_mix(
+                &cur_old_chain,
+                dh_shared.as_bytes(),
+                &sender_dh_pk,
+                &target_dh_pk,
+            )?;
+            for idx in 0..msg_num {
+                let (next_chain, mk, nonce) = ratchet_chain_step(&cur_new_chain, idx);
+                cur_new_chain = next_chain;
+                staged_skipped.push(((dh_epoch, idx), (mk, nonce)));
+            }
+
+            let (next_chain, target_key, target_nonce) =
+                ratchet_chain_step(&cur_new_chain, msg_num);
+            if !cteq(&target_nonce, &sealed.nonce) {
+                return Err(VaultError::CryptoFailed);
+            }
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(target_key.as_slice()));
+            let plaintext = cipher
+                .decrypt(
+                    Nonce::from_slice(&sealed.nonce),
+                    Payload {
+                        msg: body_ct,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|_| VaultError::CryptoFailed)?;
+
+            state.recv_chain = next_chain;
+            state.recv_epoch = dh_epoch;
+            state.recv_n = msg_num.saturating_add(1);
+            for ((ep, n), (mk, nonce)) in staged_skipped {
+                insert_skipped_key(&mut state.skipped_keys, ep, n, mk, nonce);
+            }
+            state.record_consumed(dh_epoch, msg_num);
+            state.peer_dh_pk = Some(sender_dh_pk);
+            state.peer_dh_dirty = true;
+            return Ok(plaintext);
+        }
+
+        if dh_epoch < state.recv_epoch {
+            Err(VaultError::RatchetReplay)
+        } else {
+            Err(VaultError::RatchetEpochInvalid)
+        }
+    }
+
     /// Computes a deterministic 32-byte BLAKE3 identity digest for verification UI.
     pub fn fingerprint(public_key: &[u8; 32]) -> [u8; 32] {
         *blake3::hash(public_key).as_bytes()
@@ -1139,6 +1629,131 @@ pub(crate) fn test_schnorr_public_key(seed: &[u8; 32]) -> [u8; 32] {
 #[cfg(test)]
 pub(crate) fn test_schnorr_sign(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     sign_ristretto_schnorr(seed, message).expect("valid test schnorr signature")
+}
+
+fn ratchet_chain_step(
+    chain: &SecretBytes<32>,
+    counter: u32,
+) -> (SecretBytes<32>, SecretBytes<32>, [u8; 12]) {
+    let mut input = [0u8; 36];
+    input[0..32].copy_from_slice(chain.as_slice());
+    input[32..36].copy_from_slice(&counter.to_be_bytes());
+
+    let mut raw_next = blake3::derive_key(RATCHET_CHAIN_STEP_CONTEXT, &input);
+    let mut raw_msg = blake3::derive_key(RATCHET_MSG_KEY_CONTEXT, &input);
+    let mut raw_nonce = blake3::derive_key(RATCHET_MSG_NONCE_CONTEXT, &input);
+    securezero(&mut input);
+
+    let next_chain = SecretBytes::new(raw_next);
+    let msg_key = SecretBytes::new(raw_msg);
+    let mut nonce = [0u8; 12];
+    nonce.copy_from_slice(&raw_nonce[0..12]);
+
+    securezero(&mut raw_next);
+    securezero(&mut raw_msg);
+    securezero(&mut raw_nonce);
+
+    (next_chain, msg_key, nonce)
+}
+
+fn ratchet_dh_mix(
+    chain: &SecretBytes<32>,
+    dh_shared: &[u8; 32],
+    sender_dh_pk: &[u8; 32],
+    target_dh_pk: &[u8; 32],
+) -> Result<SecretBytes<32>, VaultError> {
+    if cteq(dh_shared, &[0u8; 32]) {
+        return Err(VaultError::InvalidPeerKey);
+    }
+    let mut input = [0u8; 128];
+    input[0..32].copy_from_slice(chain.as_slice());
+    input[32..64].copy_from_slice(dh_shared);
+    input[64..96].copy_from_slice(sender_dh_pk);
+    input[96..128].copy_from_slice(target_dh_pk);
+
+    let mut raw_mixed = blake3::derive_key(RATCHET_DH_MIX_CONTEXT, &input);
+    securezero(&mut input);
+
+    let mixed = SecretBytes::new(raw_mixed);
+    securezero(&mut raw_mixed);
+    Ok(mixed)
+}
+
+fn ratchet_aad(conversation_id: &str, timestamp: i64, header: &[u8]) -> [u8; 32] {
+    let conv = conversation_id.as_bytes();
+    let mut hasher = blake3::Hasher::new_derive_key("oort.ratchet.aad.hash.v1");
+    hasher.update(RATCHET_AAD_CONTEXT);
+    hasher.update(&(conv.len() as u32).to_be_bytes());
+    hasher.update(conv);
+    hasher.update(&timestamp.to_be_bytes());
+    hasher.update(header);
+    *hasher.finalize().as_bytes()
+}
+
+fn encode_ratchet_header(
+    dh_epoch: u32,
+    msg_num: u32,
+    prev_chain_len: u32,
+    sender_dh_pk: &[u8; 32],
+    target_dh_pk: &[u8; 32],
+) -> [u8; RATCHET_HEADER_LEN] {
+    let mut header = [0u8; RATCHET_HEADER_LEN];
+    header[0..4].copy_from_slice(&RATCHET_MAGIC);
+    header[4] = RATCHET_VERSION;
+    header[5..9].copy_from_slice(&dh_epoch.to_be_bytes());
+    header[9..13].copy_from_slice(&msg_num.to_be_bytes());
+    header[13..17].copy_from_slice(&prev_chain_len.to_be_bytes());
+    header[17..49].copy_from_slice(sender_dh_pk);
+    header[49..81].copy_from_slice(target_dh_pk);
+    header
+}
+
+fn decode_ratchet_header(header: &[u8]) -> Result<(u32, u32, u32, [u8; 32], [u8; 32]), VaultError> {
+    if header.len() != RATCHET_HEADER_LEN
+        || header[0..4] != RATCHET_MAGIC
+        || header[4] != RATCHET_VERSION
+    {
+        return Err(VaultError::CorruptEnvelope);
+    }
+    let dh_epoch = u32::from_be_bytes([header[5], header[6], header[7], header[8]]);
+    let msg_num = u32::from_be_bytes([header[9], header[10], header[11], header[12]]);
+    let prev_chain_len = u32::from_be_bytes([header[13], header[14], header[15], header[16]]);
+    let sender_dh_pk: [u8; 32] = header[17..49]
+        .try_into()
+        .map_err(|_| VaultError::CorruptEnvelope)?;
+    let target_dh_pk: [u8; 32] = header[49..81]
+        .try_into()
+        .map_err(|_| VaultError::CorruptEnvelope)?;
+    Ok((
+        dh_epoch,
+        msg_num,
+        prev_chain_len,
+        sender_dh_pk,
+        target_dh_pk,
+    ))
+}
+
+fn insert_skipped_key(
+    map: &mut HashMap<(u32, u32), (SecretBytes<32>, [u8; 12])>,
+    epoch: u32,
+    msg_num: u32,
+    key: SecretBytes<32>,
+    nonce: [u8; 12],
+) {
+    while map.len() >= MAX_RATCHET_SKIPPED_KEYS {
+        if let Some(&oldest) = map.keys().min() {
+            if let Some((mut old_key, mut old_nonce)) = map.remove(&oldest) {
+                old_key.zeroize();
+                securezero(&mut old_nonce);
+            }
+        } else {
+            break;
+        }
+    }
+    if let Some((mut prev_key, mut prev_nonce)) = map.insert((epoch, msg_num), (key, nonce)) {
+        prev_key.zeroize();
+        securezero(&mut prev_nonce);
+    }
 }
 
 fn fill_random(dest: &mut [u8]) -> Result<(), VaultError> {
@@ -1536,5 +2151,192 @@ mod tests {
         );
         drop(tx2);
         handle2.join();
+    }
+
+    fn make_test_pair() -> (VaultEnclave, PeerIdentity, VaultEnclave, PeerIdentity) {
+        let mut alice = VaultEnclave::new(TarpitPolicy::for_testing());
+        let mut bob = VaultEnclave::new(TarpitPolicy::for_testing());
+        let _ = alice.create(b"alice-pass", None, false).expect("alice");
+        let _ = bob.create(b"bob-pass", None, false).expect("bob");
+        let alice_id = PeerIdentity {
+            signing_public: alice.signing_public_key().expect("a sig"),
+            x25519_public: alice.x25519_public_key().expect("a x"),
+        };
+        let bob_id = PeerIdentity {
+            signing_public: bob.signing_public_key().expect("b sig"),
+            x25519_public: bob.x25519_public_key().expect("b x"),
+        };
+        (alice, alice_id, bob, bob_id)
+    }
+
+    #[test]
+    fn ratchet_roundtrip_simultaneous_and_dh_healing() {
+        let (mut alice, alice_id, mut bob, bob_id) = make_test_pair();
+        let ts = 1_700_000_100;
+
+        // Simultaneous initial messages before either sees the other (glare-free).
+        let a1 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts, b"hello from alice")
+            .expect("a1");
+        let b1 = bob
+            .ratchet_encrypt("alice", &alice_id, "dm-ab", ts + 1, b"hello from bob")
+            .expect("b1");
+
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts, &a1)
+                .expect("bob reads a1"),
+            b"hello from alice"
+        );
+        assert_eq!(
+            alice
+                .ratchet_decrypt("bob", &bob_id, "dm-ab", ts + 1, &b1)
+                .expect("alice reads b1"),
+            b"hello from bob"
+        );
+
+        // Next round trip triggers X25519 DH epoch advance on both sides.
+        let a2 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts + 2, b"dh turn 2 from alice")
+            .expect("a2");
+        let b2 = bob
+            .ratchet_encrypt("alice", &alice_id, "dm-ab", ts + 3, b"dh turn 2 from bob")
+            .expect("b2");
+
+        let (a2_epoch, _, _, _, _) =
+            decode_ratchet_header(&a2.ciphertext[..RATCHET_HEADER_LEN]).expect("a2 header");
+        let (b2_epoch, _, _, _, _) =
+            decode_ratchet_header(&b2.ciphertext[..RATCHET_HEADER_LEN]).expect("b2 header");
+        assert_eq!(a2_epoch, 1);
+        assert_eq!(b2_epoch, 1);
+
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts + 2, &a2)
+                .expect("bob reads a2"),
+            b"dh turn 2 from alice"
+        );
+        assert_eq!(
+            alice
+                .ratchet_decrypt("bob", &bob_id, "dm-ab", ts + 3, &b2)
+                .expect("alice reads b2"),
+            b"dh turn 2 from bob"
+        );
+    }
+
+    #[test]
+    fn ratchet_out_of_order_and_replay_rejection() {
+        let (mut alice, alice_id, mut bob, bob_id) = make_test_pair();
+        let ts = 1_700_000_200;
+
+        let m0 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts, b"zero")
+            .expect("m0");
+        let m1 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts + 1, b"one")
+            .expect("m1");
+        let m2 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts + 2, b"two")
+            .expect("m2");
+
+        // Deliver out of order: m2 -> m0 -> m1.
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts + 2, &m2)
+                .expect("m2"),
+            b"two"
+        );
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts, &m0)
+                .expect("m0"),
+            b"zero"
+        );
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts + 1, &m1)
+                .expect("m1"),
+            b"one"
+        );
+
+        // Replaying any consumed message must fail closed.
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts, &m0),
+            Err(VaultError::RatchetReplay)
+        );
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts + 2, &m2),
+            Err(VaultError::RatchetReplay)
+        );
+    }
+
+    #[test]
+    fn ratchet_forward_secrecy_and_tamper_isolation() {
+        let (mut alice, alice_id, mut bob, bob_id) = make_test_pair();
+        let ts = 1_700_000_300;
+
+        let m0 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts, b"secret-0")
+            .expect("m0");
+        let m1 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", ts + 1, b"secret-1")
+            .expect("m1");
+
+        // Capture the future chain key after m0 and m1 are already sent.
+        let future_chain = SecretBytes::new(*alice.peer_ratchets["bob"].send_chain.as_array());
+        let (_, future_key, future_nonce) = ratchet_chain_step(&future_chain, 0);
+        let (_, wrong_key, wrong_nonce) = ratchet_chain_step(&future_chain, 2);
+
+        // Tampered m1 must NOT advance Bob's state.
+        let mut bad_m1 = m1.clone();
+        let last = bad_m1.ciphertext.len() - 1;
+        bad_m1.ciphertext[last] ^= 0xAA;
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts + 1, &bad_m1),
+            Err(VaultError::CryptoFailed)
+        );
+        assert_eq!(bob.peer_ratchets["alice"].recv_n, 0);
+
+        // Authentic m0 and m1 still decrypt normally after the rejected tamper.
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts, &m0)
+                .expect("m0"),
+            b"secret-0"
+        );
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", ts + 1, &m1)
+                .expect("m1"),
+            b"secret-1"
+        );
+
+        // Keys derived from the future chain state cannot decrypt past m0.
+        let header0 = &m0.ciphertext[..RATCHET_HEADER_LEN];
+        let body0 = &m0.ciphertext[RATCHET_HEADER_LEN..];
+        let aad0 = ratchet_aad("dm-ab", ts, header0);
+        for (k, n) in [(future_key, future_nonce), (wrong_key, wrong_nonce)] {
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(k.as_slice()));
+            assert!(
+                cipher
+                    .decrypt(
+                        Nonce::from_slice(&n),
+                        Payload {
+                            msg: body0,
+                            aad: &aad0,
+                        },
+                    )
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn ratchet_zeroizes_all_state_on_lock_and_drop() {
+        let (mut alice, _alice_id, _bob, bob_id) = make_test_pair();
+        let _ = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", 1_700_000_400, b"ephemeral")
+            .expect("encrypt");
+        assert!(alice.peer_ratchets.contains_key("bob"));
+
+        alice.lock();
+        assert!(alice.peer_ratchets.is_empty());
+        assert_eq!(
+            alice.ratchet_encrypt("bob", &bob_id, "dm-ab", 1_700_000_401, b"after lock"),
+            Err(VaultError::Locked)
+        );
     }
 }

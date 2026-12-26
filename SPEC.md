@@ -42,14 +42,12 @@ Oort’s architecture is structured like a classical four-column (tetrastyle) pa
 
 
 
-4. Qubes-Inspired Numbered Bus Architecture (Bus 0–Bus 5)
-All internal components are privilege-separated into six predefined, numbered compartments communicating strictly via serializable serde messages over typed tokio::sync::mpsc channels (designed to map directly to Qubes OS qrexec split-VM pipes in the final personal milestone):
-	•	Bus 0 — Control & Guard (guard.rs): Supervisor bus. Monitors self-process integrity (debugger flags, own binary BLAKE3 hash, DYLD_INSERT_LIBRARIES/LD_PRELOAD), triggers immediate RAM key zeroing on Bus 1, freezes Bus 3, and displays the user-confirmed emergency wipe prompt on Bus 5.
-	•	Bus 1 — Vault & Key Enclave (vault.rs): Offline cryptographic compartment. Holds unlocked Ristretto255, X25519, and ChaCha20-Poly1305 keys in RAM, handles Argon2id progressive memory-hardening tarpits (scaling RAM/iterations on failed unlock attempts) plus optional local TOTP/keyfile MFA, and performs signing/encryption requests for other buses.
-	•	Bus 2 — Local Storage (db.rs): Serializes encrypted local SQLite reads/writes and message outbox state.
-	•	Bus 3 — Transport & Routing (transport.rs): Manages i2pd (SAMv3), optional Tor, custom routing rules, and asymmetric TCP drip-feed tarpits against incoming connection spam. Never accesses raw keys or plaintext messages.
-	•	Bus 4 — Group Gossip & Peer Sync (sync.rs): Handles serverless P2P direct fanout for groups and compact BLAKE3 digest comparisons so offline peers catch up seamlessly without central relay servers.
-	•	Bus 5 — Presentation & Motion (ui.rs & intro.rs): Isolated egui interface, spring physics, and startup animation.
+4. 4-Process Isolation & Numbered Bus Architecture (Bus 0–Bus 5)
+All internal components are separated into six numbered compartments running across four isolated OS processes connected by direct OS pipes (`src/ipc.rs`, ready to map to Qubes OS `qrexec` split-VM pipes in Milestone 6):
+	•	Launcher process (Bus 0 — guard.rs): Starts the other three processes and relays zero chat or vault messages. Monitors self-process integrity (DYLD_INSERT_LIBRARIES/LD_PRELOAD, own binary BLAKE3 hash, release-build debugger flag), kills and reaps the Vault process on any tamper alert, and displays the user-confirmed emergency wipe prompt on Screen.
+	•	Vault process (Bus 1 — vault.rs & Bus 2 — db.rs): Offline cryptographic and encrypted SQLite process with zero network access (OS sandboxed). Holds unlocked Ristretto255, X25519, and ChaCha20-Poly1305 keys in RAM, runs the per-peer X25519 + BLAKE3 Double Ratchet for 1:1 forward secrecy (wiping old message keys after every message), handles Argon2id progressive memory-hardening tarpits plus optional local TOTP/keyfile MFA, and accepts only a strict size-bounded allowlist of requests (`VaultRequest`). Vault never returns secret keys and never signs arbitrary bytes.
+	•	Network process (Bus 3 — transport.rs & Bus 4 — sync.rs): Handles i2pd (SAMv3), optional Tor, fixed-size padded gossip sync, and asymmetric TCP drip-feed tarpits. Restricted to loopback router ports and blocked from vault files; never receives raw keys or plaintext messages.
+	•	Screen process (Bus 5 — ui.rs & intro.rs): Isolated egui interface, spring physics, and startup animation. Holds zero secret keys, zero network sockets, and zero direct vault file access; talks directly to Vault (allowlisted requests) and Launcher (tamper prompts/owner decisions) over pipes.
 
 
 
@@ -80,7 +78,7 @@ All internal components are privilege-separated into six predefined, numbered co
 
 
 6. Long-Term Milestone Roadmap (Do Not Build Yet)
-	•	Milestone 1: Core skeleton, config.toml loader, Bus 0–Bus 5 channel definitions, and en/es/zh localization table.
+	•	Milestone 1: Core skeleton, 4-process isolation over OS pipes (`src/ipc.rs`), config.toml loader, Bus 0–Bus 5 channel definitions, and en/es/zh localization table.
 	•	Milestone 2: Bus 1 & Bus 2 local vault unlock (Argon2id progressive tarpit, optional offline MFA, encrypted SQLite storage, fastops.rs securezero assembly).
 	•	Milestone 3: Bus 5 Ochre-Tinted Stone egui chat UI, damped spring physics, Animation Intensity slider, and the Four-Column Pantheon viewer.
 	•	Milestone 4: Bus 3 & Bus 4 i2pd SAMv3 P2P messaging, one-click invites, and serverless BLAKE3 group gossip sync.

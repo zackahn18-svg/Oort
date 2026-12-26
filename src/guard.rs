@@ -118,6 +118,7 @@ pub struct GuardSupervisor {
     wipe_targets: Vec<PathBuf>,
     last_wipe_report: Option<WipeReport>,
     vault_kill_switch: Option<VaultKillSwitch>,
+    vault_process_killer: Option<Box<dyn FnMut() -> bool + Send>>,
     bus1_tx: mpsc::Sender<Bus1Message>,
     bus2_tx: mpsc::Sender<Bus2Message>,
     bus3_tx: mpsc::Sender<Bus3Message>,
@@ -147,6 +148,7 @@ impl GuardSupervisor {
             wipe_targets: default_local_wipe_targets(),
             last_wipe_report: None,
             vault_kill_switch: None,
+            vault_process_killer: None,
             bus1_tx,
             bus2_tx,
             bus3_tx,
@@ -158,6 +160,16 @@ impl GuardSupervisor {
     /// deterministically wipes RAM keys and stops the vault even if `bus1_tx` is congested.
     pub fn with_vault_kill_switch(mut self, kill_switch: VaultKillSwitch) -> Self {
         self.vault_kill_switch = Some(kill_switch);
+        self
+    }
+
+    /// Attaches a process-level terminator used in 4-process isolation mode so Bus 0
+    /// kills and reaps the isolated Vault child process on tamper lockout.
+    pub fn with_vault_process_killer(
+        mut self,
+        killer: impl FnMut() -> bool + Send + 'static,
+    ) -> Self {
+        self.vault_process_killer = Some(Box::new(killer));
         self
     }
 
@@ -266,12 +278,13 @@ impl GuardSupervisor {
     }
 
     fn terminate_vault_and_confirm(&mut self) -> bool {
+        let proc_killed = self.vault_process_killer.as_mut().is_some_and(|k| k());
         let kill_confirmed = self
             .vault_kill_switch
             .as_ref()
             .is_some_and(VaultKillSwitch::terminate);
         let bus1_delivered = self.bus1_tx.try_send(Bus1Message::Shutdown).is_ok();
-        if kill_confirmed || bus1_delivered {
+        if proc_killed || kill_confirmed || bus1_delivered {
             self.keys_wiped_confirmed = true;
         }
         self.keys_wiped_confirmed
@@ -368,7 +381,7 @@ pub fn parse_proc_tracer_pid(status_text: &str) -> bool {
     false
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(debug_assertions)))]
 fn detect_self_debugger_attached() -> bool {
     // Strictly reads our own `/proc/self/status` — never scans `/proc/<other>` or process lists.
     match fs::read_to_string("/proc/self/status") {
@@ -377,7 +390,7 @@ fn detect_self_debugger_attached() -> bool {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(debug_assertions)))]
 fn detect_self_debugger_attached() -> bool {
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -387,7 +400,7 @@ fn detect_self_debugger_attached() -> bool {
     unsafe { IsDebuggerPresent() != 0 }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+#[cfg(any(debug_assertions, not(any(target_os = "linux", target_os = "windows"))))]
 fn detect_self_debugger_attached() -> bool {
     false
 }
@@ -649,5 +662,63 @@ mod tests {
         drop(full_tx);
         drop(guard_with_kill);
         handle.join();
+    }
+
+    #[test]
+    fn process_killer_confirms_vault_termination_even_without_bus1_listener() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Case 1: killer returns true -> keys_wiped confirmed even with bus1_rx dropped.
+        let (bus1_tx, bus1_rx) = mpsc::channel(1);
+        drop(bus1_rx);
+        let (bus2_tx, _bus2_rx) = mpsc::channel(4);
+        let (bus3_tx, _bus3_rx) = mpsc::channel(4);
+        let (bus5_tx, mut bus5_rx) = mpsc::channel(4);
+        let called = Arc::new(AtomicBool::new(false));
+        let called_clone = Arc::clone(&called);
+
+        let mut guard_ok = GuardSupervisor::new(bus1_tx, bus2_tx, bus3_tx, bus5_tx)
+            .with_vault_process_killer(move || {
+                called_clone.store(true, Ordering::SeqCst);
+                true
+            });
+        guard_ok
+            .handle_bus_message_now(Bus0Message::IntegrityAlert {
+                detail: "vault kill ok".to_owned(),
+            })
+            .expect("alert handled");
+        assert!(called.load(Ordering::SeqCst));
+        assert!(guard_ok.keys_wiped_confirmed());
+        assert!(matches!(
+            bus5_rx.try_recv().ok(),
+            Some(Bus5Message::ShowTamperPrompt {
+                keys_wiped: true,
+                ..
+            })
+        ));
+
+        // Case 2: killer returns false -> keys_wiped honestly reported as false.
+        let (bus1_tx2, bus1_rx2) = mpsc::channel(1);
+        drop(bus1_rx2);
+        let (bus2_tx2, _bus2_rx2) = mpsc::channel(4);
+        let (bus3_tx2, _bus3_rx2) = mpsc::channel(4);
+        let (bus5_tx2, mut bus5_rx2) = mpsc::channel(4);
+
+        let mut guard_fail = GuardSupervisor::new(bus1_tx2, bus2_tx2, bus3_tx2, bus5_tx2)
+            .with_vault_process_killer(|| false);
+        guard_fail
+            .handle_bus_message_now(Bus0Message::IntegrityAlert {
+                detail: "vault kill failed".to_owned(),
+            })
+            .expect("alert handled");
+        assert!(!guard_fail.keys_wiped_confirmed());
+        assert!(matches!(
+            bus5_rx2.try_recv().ok(),
+            Some(Bus5Message::ShowTamperPrompt {
+                keys_wiped: false,
+                ..
+            })
+        ));
     }
 }

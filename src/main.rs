@@ -6,64 +6,48 @@ mod db;
 mod fastops;
 mod guard;
 mod intro;
+mod ipc;
 mod lang;
 mod sync;
 mod transport;
 mod ui;
 mod vault;
 
-use bus::{Bus0Message, Bus5Message, BusFabric, BusSenders};
+use bus::Bus5Message;
 use config::Config;
 use eframe::egui;
-use guard::GuardSupervisor;
 use intro::StartupIntro;
+use ipc::{ProcessRole, ScreenBridge};
 use lang::TextKey;
-use tokio::sync::mpsc;
 use ui::{ChatUi, OCHRE_STONE};
-use vault::{TarpitPolicy, VaultHandle, VaultWorker};
 
+/// Isolated `Screen` process (Bus 5).
+/// Holds zero secret keys, zero network sockets, and zero direct vault file access;
+/// communicates strictly over OS pipes with `Vault` and `Launcher`.
 struct OortApp {
     config: Config,
-    senders: BusSenders,
-    bus0_rx: mpsc::Receiver<Bus0Message>,
-    bus5_rx: mpsc::Receiver<Bus5Message>,
-    _vault: VaultHandle,
-    guard: GuardSupervisor,
+    bridge: ScreenBridge,
     intro: StartupIntro,
     chat_ui: ChatUi,
 }
 
 impl OortApp {
-    fn new(cc: &eframe::CreationContext<'_>, config: Config, fabric: BusFabric) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, config: Config, bridge: ScreenBridge) -> Self {
         ChatUi::apply_theme(&cc.egui_ctx);
-
-        let BusFabric { senders, receivers } = fabric;
-        // Start the dedicated Bus 1 vault listener immediately so GuardSupervisor
-        // shutdown/zeroize commands are never dropped on an unlistened channel.
-        let (vault_handle, vault_kill) =
-            VaultWorker::spawn(receivers.bus1, TarpitPolicy::default());
-
-        let mut guard = GuardSupervisor::new(
-            senders.bus1.clone(),
-            senders.bus2.clone(),
-            senders.bus3.clone(),
-            senders.bus5.clone(),
-        )
-        .with_vault_kill_switch(vault_kill);
-        let _ = guard.run_audit_once();
-
         let intro = StartupIntro::new(config.ui.animation_intensity);
 
         Self {
             config,
-            senders,
-            bus0_rx: receivers.bus0,
-            bus5_rx: receivers.bus5,
-            _vault: vault_handle,
-            guard,
+            bridge,
             intro,
             chat_ui: ChatUi::default(),
         }
+    }
+}
+
+impl Drop for OortApp {
+    fn drop(&mut self) {
+        self.bridge.send_closing();
     }
 }
 
@@ -73,11 +57,7 @@ impl eframe::App for OortApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        while let Ok(bus0_msg) = self.bus0_rx.try_recv() {
-            let _ = self.guard.handle_bus_message_now(bus0_msg);
-        }
-
-        while let Ok(message) = self.bus5_rx.try_recv() {
+        while let Some(message) = self.bridge.try_recv_control() {
             match message {
                 Bus5Message::Ready => {}
                 Bus5Message::ShowTamperPrompt { reason, keys_wiped } => {
@@ -104,32 +84,66 @@ impl eframe::App for OortApp {
         }
 
         if let Some(decision) = self.chat_ui.show(ui, &mut self.config) {
-            let _ = self
-                .senders
-                .bus0
-                .try_send(Bus0Message::OwnerDecision(decision));
+            let _ = self.bridge.send_owner_decision(decision);
         }
     }
 }
 
 fn main() -> eframe::Result {
-    let config = Config::load_or_create();
-    let window_title = config.language.text(TextKey::WindowTitle);
-
-    let fabric = BusFabric::new();
-    let _ = fabric.senders.bus5.try_send(Bus5Message::Ready);
-
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_app_id("oort")
-            .with_inner_size([1040.0, 680.0])
-            .with_min_inner_size([680.0, 440.0]),
-        ..Default::default()
+    let role_args = match ipc::parse_role_args(std::env::args()) {
+        Ok(args) => args,
+        Err(err) => {
+            eprintln!("oort: {err}");
+            std::process::exit(2);
+        }
     };
 
-    eframe::run_native(
-        window_title,
-        options,
-        Box::new(move |cc| Ok(Box::new(OortApp::new(cc, config, fabric)))),
-    )
+    match role_args.role {
+        ProcessRole::Launcher => {
+            if let Err(err) = ipc::run_launcher() {
+                eprintln!("oort launcher error: {err}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        ProcessRole::Vault => {
+            if let Err(err) = ipc::run_vault_process(&role_args) {
+                eprintln!("oort vault error: {err}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        ProcessRole::Network => {
+            if let Err(err) = ipc::run_network_process() {
+                eprintln!("oort network error: {err}");
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        ProcessRole::Screen => {
+            let bridge = match ScreenBridge::init(&role_args) {
+                Ok(bridge) => bridge,
+                Err(err) => {
+                    eprintln!("oort screen init error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let config = Config::load_or_create();
+            let window_title = config.language.text(TextKey::WindowTitle);
+
+            let options = eframe::NativeOptions {
+                viewport: egui::ViewportBuilder::default()
+                    .with_app_id("oort")
+                    .with_inner_size([1040.0, 680.0])
+                    .with_min_inner_size([680.0, 440.0]),
+                ..Default::default()
+            };
+
+            eframe::run_native(
+                window_title,
+                options,
+                Box::new(move |cc| Ok(Box::new(OortApp::new(cc, config, bridge)))),
+            )
+        }
+    }
 }
