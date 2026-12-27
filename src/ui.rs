@@ -430,6 +430,8 @@ pub struct ChatUi {
     selected_peer: Option<usize>,
     messages: Vec<BubbleItem>,
     messages_dirty: bool,
+    contacts_dirty: bool,
+    last_contact_poll: Instant,
     last_message_poll: Instant,
     draft: String,
     send_spring: Spring,
@@ -469,6 +471,8 @@ impl Default for ChatUi {
             selected_peer: None,
             messages: Vec::new(),
             messages_dirty: false,
+            contacts_dirty: false,
+            last_contact_poll: Instant::now(),
             last_message_poll: Instant::now(),
             draft: String::new(),
             send_spring: Spring::settled(0.0),
@@ -516,6 +520,7 @@ impl ChatUi {
 
     /// Marks the active chat message list stale so it refreshes from the Vault on the next frame.
     pub fn mark_messages_dirty(&mut self) {
+        self.contacts_dirty = true;
         self.messages_dirty = true;
     }
 
@@ -581,19 +586,23 @@ impl ChatUi {
             self.refresh_local_destination(bridge);
         }
 
+        let lang = config.language;
+
+        if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
+            if self.contacts_dirty || (self.peers.is_empty() &&
+                self.last_contact_poll.elapsed() >= Duration::from_secs(5)) {
+                self.refresh_contacts(bridge);
+            }
+            self.render_sidebar(ui, lang, time_secs, intensity, bridge);
+        }
+
+        // Resolve the selected conversation after navigation, even at zero animation.
         if matches!(self.vault_state, VaultUiState::Unlocked { .. })
             && self.selected_peer.is_some()
             && (self.messages_dirty
                 || self.last_message_poll.elapsed() >= Duration::from_secs(MESSAGE_POLL_SECS))
         {
             self.refresh_messages(bridge, intensity);
-        }
-
-        let lang = config.language;
-
-        if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
-            self.render_sidebar(ui, lang, time_secs, intensity, bridge);
-
         }
 
         if let Some(reason) = self.tamper_banner.clone() {
@@ -691,6 +700,8 @@ impl ChatUi {
     }
 
     fn refresh_contacts(&mut self, bridge: &ScreenBridge) {
+        self.contacts_dirty = false;
+        self.last_contact_poll = Instant::now();
         match bridge.vault_request(VaultRequest::ListContacts) {
             Ok(VaultResponse::Contacts(list)) => {
                 let prev_id = self
@@ -702,10 +713,15 @@ impl ChatUi {
                     self.peers
                         .iter()
                         .position(|p| p.id == id)
-                        .or_else(|| (!self.peers.is_empty()).then_some(0))
+
                 } else {
                     (!self.peers.is_empty()).then_some(0)
                 };
+                if self.selected_peer.is_none() {
+                    self.messages.clear();
+                    zeroize_string(&mut self.draft);
+                    self.show_verification_code = false;
+                }
                 self.messages_dirty = true;
             }
             Ok(VaultResponse::Error(err)) => self.status_error = Some(err),
@@ -783,6 +799,92 @@ impl ChatUi {
         self.add_peer_nickname.clear();
         self.generated_invite = None; self.compact_invite = None; self.copied_notice = None;
         self.focus_invite = false;
+    }
+
+    fn friend_list(&mut self, ui: &mut egui::Ui, lang: Language) {
+        let search_id = egui::Id::new("saved_friend_search");
+        // Consume before TextEdit or the composer can handle Enter.
+        let enter = ui.memory(|m| m.has_focus(search_id))
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let search = ui.add(egui::TextEdit::singleline(&mut self.search)
+            .id(search_id)
+            .hint_text(words(lang,"Search saved friends","Buscar en mis amigos","搜索已添加的好友"))
+            .margin(egui::Margin::symmetric(10,7)).desired_width(f32::INFINITY));
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND,egui::Key::F)) {
+            search.request_focus();
+        }
+        if search.gained_focus() { self.focus_chat = false; }
+        let query = self.search.trim().to_lowercase();
+        let matches: Vec<usize> = self.peers.iter().enumerate()
+            .filter(|(_, p)| p.nickname.to_lowercase().contains(&query))
+            .map(|(idx, _)| idx).collect();
+        let mut open = if enter && matches.len() == 1 { Some(matches[0]) } else { None };
+        ui.add_space(6.0);
+        let h = (ui.available_height()-168.0).max(54.0);
+        egui::ScrollArea::vertical().id_salt("saved_friends")
+            .max_height(h).auto_shrink([false,false]).show(ui, |ui| {
+                if matches.is_empty() {
+                    let pasted = query.starts_with("oort://");
+                    let label = if pasted {
+                        words(lang,"Open invitation","Abrir invitación","打开邀请")
+                    } else {
+                        words(lang,"Add by invitation","Añadir por invitación","通过邀请添加")
+                    };
+                    let action = ui.add_sized([ui.available_width(), 36.0], egui::Button::new(label)
+                        .fill(CHALK_PEBBLE).corner_radius(10));
+                    if action.clicked() || (enter && !query.is_empty()) {
+                        if pasted {
+                            self.add_peer_uri = self.search.chars().take(INVITE_INPUT_LIMIT + 1).collect();
+                            self.search.clear();
+                        }
+                        self.active_view = ActiveView::Chat;
+                        self.show_my_invite = false;
+                        self.show_add_peer = true;
+                        self.focus_invite = true;
+                        self.status_error = None;
+                        ui.request_repaint();
+                    }
+                    ui.label(if self.peers.is_empty() {
+                        words(lang,"No saved friends yet. Exchange invitations on both devices.",
+                            "Intercambia invitaciones en ambos dispositivos.","请在两台设备上互相添加邀请。")
+                    } else {
+                        words(lang,"No saved friend matches. Check the name or use their invitation.",
+                            "Sin resultados. Comprueba el nombre o usa la invitación.","没有匹配的好友，请检查昵称或使用邀请。")
+                    });
+                    if !query.is_empty() && ui.link(words(lang,"Clear search","Borrar búsqueda","清除搜索")).clicked() {
+                        self.search.clear();
+                    }
+                }
+                for idx in matches {
+                    let peer = &self.peers[idx];
+                    let selected = self.selected_peer == Some(idx) && self.active_view == ActiveView::Chat
+                        && !self.show_add_peer && !self.show_my_invite;
+                    let response = Self::friend_button(ui, peer, lang, selected);
+                    if response.clicked() { open = Some(idx); }
+                    ui.add_space(5.0);
+                }
+            });
+        if let Some(idx) = open {
+            self.switch_chat(idx);
+            search.surrender_focus();
+            self.search.clear();
+            ui.request_repaint();
+        }
+    }
+
+    fn friend_button(ui: &mut egui::Ui, peer: &PeerItem, lang: Language, selected: bool) -> egui::Response {
+        // A single native egui button owns the entire row, including the nickname.
+        // A stable contact ID keeps the press and release together across filtering.
+        let fill = if selected { MUTED_CLAY_OCHRE } else { CHALK_PEBBLE };
+        let ink = if selected { WARM_CREAM } else { CHARCOAL_SLATE };
+        let badge = if peer.verified { TextKey::VerifiedBadge } else { TextKey::UnverifiedBadge };
+        let title = format!("{}\n{}", peer.nickname, lang.text(badge));
+        ui.push_id(("open_friend", &peer.id), |ui| {
+            let width = ui.available_width();
+            ui.add(egui::Button::new(egui::RichText::new(title).size(14.0).color(ink))
+                .min_size(egui::vec2(width, 52.0)).fill(fill).corner_radius(12).wrap())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+        }).inner
     }
 
     fn render_sidebar(
@@ -901,43 +1003,7 @@ impl ChatUi {
                 );
                 ui.add_space(6.0);
 
-                let search = ui.add(egui::TextEdit::singleline(&mut self.search)
-                    .hint_text(words(lang,"Find a friend","Buscar","搜索好友"))
-                    .margin(egui::Margin::symmetric(10,7)).desired_width(f32::INFINITY));
-                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND,egui::Key::F)) {
-                    search.request_focus();
-                }
-                let query = self.search.trim().to_lowercase();
-                ui.add_space(6.0);
-                let h = (ui.available_height()-168.0).max(48.0);
-                egui::ScrollArea::vertical().max_height(h).auto_shrink([false,false]).show(ui,|ui| {
-                    if self.peers.is_empty() {
-                        ui.label(lang.text(TextKey::EmptyPeersHint));
-                    }
-                    for idx in 0..self.peers.len() {
-                        let peer = &self.peers[idx];
-                        if !peer.nickname.to_lowercase().contains(&query) { continue; }
-                        let selected = self.selected_peer == Some(idx) && self.active_view == ActiveView::Chat;
-                        let fill = if selected { MUTED_CLAY_OCHRE } else { CHALK_PEBBLE };
-                        let ink = if selected { WARM_CREAM } else { CHARCOAL_SLATE };
-                        let response = egui::Frame::NONE.fill(fill).corner_radius(14)
-                            .inner_margin(9).show(ui,|ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    avatar(ui,&peer.nickname);
-                                    ui.vertical(|ui| {
-                                        ui.label(egui::RichText::new(&peer.nickname).strong().size(15.0).color(ink));
-                                        let badge = if peer.verified {TextKey::VerifiedBadge} else {TextKey::UnverifiedBadge};
-                                        ui.label(egui::RichText::new(lang.text(badge)).size(11.5).color(ink));
-                                    });
-                                });
-                            }).response.interact(egui::Sense::click());
-                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            self.switch_chat(idx);
-                        }
-                        ui.add_space(5.0);
-                    }
-                });
+                self.friend_list(ui, lang);
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     if is_unlocked {
@@ -1350,6 +1416,7 @@ impl ChatUi {
         self.show_add_peer = false;
         self.show_my_invite = false;
         self.focus_chat = true;
+        self.messages_dirty = true;
     }
 
     fn render_vault_setup_view(&mut self, ui: &mut egui::Ui, lang: Language, bridge: &ScreenBridge, config: &mut Config, motion:f32) {
@@ -1562,6 +1629,9 @@ impl ChatUi {
                         .strong()
                         .color(CHARCOAL_SLATE),
                 );
+                ui.label(words(lang, "Both people need to add each other. Paste their invitation here, then share yours.",
+                    "Ambos deben añadirse. Pega su invitación y comparte la tuya.",
+                    "双方都需要添加对方。请粘贴对方的邀请，并分享你的邀请。"));
                 ui.add_space(6.0);
                 let id = egui::Id::new("friend_invitation_text");
                 if std::mem::take(&mut self.focus_invite) {
@@ -2528,6 +2598,70 @@ mod tests {
         let (text, send, _) = frame(vec![key(Key::Enter, Modifiers::NONE)], Modifiers::NONE);
         assert!(send);
         assert_eq!(text, "Hello\n");
+    }
+
+    fn friend_frame(chat: &mut ChatUi, ctx: &egui::Context, events: Vec<egui::Event>, focus: bool) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(224.0,600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            if focus {
+                ui.memory_mut(|m| m.request_focus(egui::Id::new("saved_friend_search")));
+            }
+            chat.friend_list(ui, Language::En);
+        });
+        output.textures_delta.clear();
+    }
+
+    fn saved_friend(name: &str) -> PeerItem {
+        PeerItem {
+            id: name.into(), nickname: name.into(), destination: String::new(),
+            destination_short: String::new(), signing_public: [0;32], x25519_public: [0;32],
+            route_override: None, verified: false, created_at: 0,
+        }
+    }
+
+    #[test]
+    fn click_friend_name_or_row_edge_opens_chat_from_invites() {
+        for x in [112.0, 18.0, 199.0] {
+            let ctx = egui::Context::default();
+            let mut chat = ChatUi::default();
+            chat.peers = vec![saved_friend("Fern"),saved_friend("Gudi")];
+            chat.selected_peer = Some(0);
+            chat.search = "gudi".into();
+            chat.show_add_peer = true;
+            let pos = egui::pos2(x,65.0);
+            friend_frame(&mut chat, &ctx, vec![], false);
+            for pressed in [true,false] {
+                friend_frame(&mut chat, &ctx, vec![egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed, modifiers: egui::Modifiers::NONE }], false);
+            }
+            assert_eq!(chat.selected_peer, Some(1), "click at {x}");
+            assert!(chat.focus_chat && chat.messages_dirty && !chat.show_add_peer);
+            assert!(chat.search.is_empty());
+        }
+    }
+
+    #[test]
+    fn friend_search_enter_opens_saved_chat_or_requests_an_invitation() {
+        for count in 0..=2 {
+            let ctx = egui::Context::default();
+            let mut chat = ChatUi::default();
+            chat.search = "Gudi".into();
+            if count > 0 { chat.peers.push(saved_friend("Gudi")); }
+            if count > 1 { chat.peers.push(saved_friend("Gudi Two")); }
+            friend_frame(&mut chat, &ctx, vec![], true);
+            friend_frame(&mut chat, &ctx, vec![egui::Event::Key {
+                key: egui::Key::Enter, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE,
+            }], false);
+            assert_eq!(chat.selected_peer, (count == 1).then_some(0));
+            assert_eq!(chat.show_add_peer, count == 0);
+            assert_eq!(chat.focus_chat, count == 1);
+        }
     }
 
     #[test]
