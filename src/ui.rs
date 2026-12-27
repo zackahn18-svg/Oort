@@ -234,6 +234,30 @@ fn river(ui: &mut egui::Ui, height: f32, motion: f32) {
     }
 }
 
+// Keep editing tied to the field that opened the menu. No background clipboard reads.
+fn edit_menu(field: &egui::Response, lang: Language, secret: bool) {
+    field.context_menu(|ui| {
+        use egui::ViewportCommand;
+        let mut action = None;
+        if !secret {
+            if ui.button(words(lang,"Cut","Cortar","剪切")).clicked() {
+                action = Some(ViewportCommand::RequestCut);
+            }
+            if ui.button(words(lang,"Copy","Copiar","复制")).clicked() {
+                action = Some(ViewportCommand::RequestCopy);
+            }
+        }
+        if ui.button(words(lang,"Paste","Pegar","粘贴")).clicked() {
+            action = Some(ViewportCommand::RequestPaste);
+        }
+        if let Some(cmd) = action {
+            ui.close();
+            field.request_focus();
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+    });
+}
+
 fn avatar(ui: &mut egui::Ui, name: &str) {
     let (r,_) = ui.allocate_exact_size(egui::vec2(32.0,32.0),egui::Sense::hover());
     let colors = [0xffd59d_u32, 0xb4ead5, 0xe3d7ff, 0xffcbbd];
@@ -1103,11 +1127,13 @@ impl ChatUi {
                                     ui.label(lang.text(TextKey::PassphraseLabel));
                                     let pw = ui.add(egui::TextEdit::singleline(&mut self.passphrase_input)
                                         .password(true).desired_width(f32::INFINITY));
-                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    edit_menu(&pw, lang, true);
+                                        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     if setup {
                                         ui.label(lang.text(TextKey::ConfirmPassphraseLabel));
                                         let confirm = ui.add(egui::TextEdit::singleline(&mut self.confirm_passphrase_input)
                                             .password(true).desired_width(f32::INFINITY));
+                                        edit_menu(&confirm, lang, true);
                                         if pw.lost_focus() && enter { confirm.request_focus(); }
                                         submit = confirm.lost_focus() && enter;
                                         ui.label(egui::RichText::new(words(lang,
@@ -1118,6 +1144,7 @@ impl ChatUi {
                                         ui.label(lang.text(TextKey::TotpCodeLabel));
                                         let code = ui.add(egui::TextEdit::singleline(&mut self.totp_input)
                                             .char_limit(6).desired_width(f32::INFINITY));
+                                        edit_menu(&code, lang, true);
                                         submit = (pw.lost_focus() || code.lost_focus()) && enter;
                                     }
                                     if let Some(err) = &self.status_error {
@@ -1380,17 +1407,19 @@ impl ChatUi {
                         .color(CHARCOAL_SLATE),
                 );
                 ui.add_space(6.0);
-                ui.add(
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.add_peer_uri)
                         .hint_text(lang.text(TextKey::InviteUriPlaceholder))
                         .desired_width(f32::INFINITY),
                 );
+                edit_menu(&field, lang, false);
                 ui.add_space(4.0);
-                ui.add(
+                let field = ui.add(
                     egui::TextEdit::singleline(&mut self.add_peer_nickname)
                         .hint_text(lang.text(TextKey::NicknamePlaceholder))
                         .desired_width(f32::INFINITY),
                 );
+                edit_menu(&field, lang, false);
                 ui.add_space(6.0);
                 let btn = egui::Button::new(
                     egui::RichText::new(lang.text(TextKey::AddPeerConfirmButton))
@@ -1752,27 +1781,9 @@ impl ChatUi {
                 }
                 ui.horizontal(|ui| {
                     let input_width = (ui.available_width() - 96.0).max(120.0);
-                    let id = ui.make_persistent_id(("draft", &self.peers[selected_idx].id));
-                    if self.focus_chat {
-                        ui.memory_mut(|m| m.request_focus(id));
-                        self.focus_chat = false;
-                    }
-                    if ui.memory(|m| m.has_focus(id)) && !self.has_pending_tamper_modal() {
-                        should_send = ui.input_mut(|i| {
-                            !i.modifiers.shift && !i.modifiers.alt &&
-                                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
-                                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-                        });
-                    }
-                    let response = egui::ScrollArea::vertical().max_height(112.0)
-                        .auto_shrink([false,true]).max_width(input_width)
-                        .show(ui, |ui| {
-                            ui.add(egui::TextEdit::multiline(&mut self.draft).id(id)
-                                .desired_rows(1).desired_width((input_width-30.0).max(70.0))
-                                .hint_text(lang.text(TextKey::MessagePlaceholder))
-                                .margin(egui::Margin::symmetric(12,9)))
-                        }).inner;
-
+                    let peer_id = self.peers[selected_idx].id.clone();
+                    let (response, pressed) = self.composer(ui, lang, &peer_id, input_width);
+                    should_send = pressed;
                     ui.add_space(8.0);
                     let bounce = self.send_spring.position * 4.0;
                     let send_fill =
@@ -1896,6 +1907,33 @@ impl ChatUi {
                         }
                     });
             });
+    }
+
+    fn composer(&mut self, ui: &mut egui::Ui, lang: Language, peer_id: &str, input_width: f32) -> (egui::Response, bool) {
+        let id = ui.make_persistent_id(("draft", peer_id));
+        if self.focus_chat {
+            ui.memory_mut(|m| m.request_focus(id));
+            self.focus_chat = false;
+        }
+        let mut should_send = false;
+        if ui.memory(|m| m.has_focus(id)) && !self.has_pending_tamper_modal() {
+            should_send = ui.input_mut(|i| {
+                !i.modifiers.shift && !i.modifiers.alt &&
+                    (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                    || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            });
+        }
+        let response = egui::ScrollArea::vertical().id_salt(("compose",peer_id)).max_height(112.0)
+            .auto_shrink([false,true]).max_width(input_width)
+            .show(ui, |ui| {
+                ui.add(egui::TextEdit::multiline(&mut self.draft).id(id)
+                    .desired_rows(1).desired_width((input_width-30.0).max(70.0))
+                    .hint_text(lang.text(TextKey::MessagePlaceholder))
+                    .margin(egui::Margin::symmetric(12,9)))
+            }).inner;
+
+        edit_menu(&response, lang, false);
+        (response, should_send)
     }
 
     fn send_draft_message(
@@ -2153,6 +2191,39 @@ fn delivery_label(lang: Language, status: DeliveryStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_handles_selection_clipboard_newlines_and_send() {
+        use egui::{Event, Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut chat = ChatUi::default();
+        chat.focus_chat = true;
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers,
+        };
+        let mut frame = |events, modifiers| {
+            let mut send = false;
+            let input = egui::RawInput { events, modifiers, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| {
+                send |= chat.composer(ui, Language::En, "fern", 360.0).1;
+            });
+            (chat.draft.clone(), send, output.platform_output.commands)
+        };
+        frame(vec![], Modifiers::NONE);
+        frame(vec![Event::Paste("first".into())], Modifiers::NONE);
+        let select = || key(Key::A, Modifiers::COMMAND);
+        let (text, _, commands) = frame(vec![select(), Event::Copy], Modifiers::COMMAND);
+        assert_eq!(text, "first");
+        assert!(commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "first")));
+        let (text, _, _) = frame(vec![Event::Paste("Hello".into())], Modifiers::NONE);
+        assert_eq!(text, "Hello");
+        let (text, send, _) = frame(vec![key(Key::Enter, Modifiers::SHIFT)], Modifiers::SHIFT);
+        assert!(!send);
+        assert_eq!(text, "Hello\n");
+        let (text, send, _) = frame(vec![key(Key::Enter, Modifiers::NONE)], Modifiers::NONE);
+        assert!(send);
+        assert_eq!(text, "Hello\n");
+    }
 
     #[test]
     fn drafts_follow_the_friend_and_clear_on_lock() {
