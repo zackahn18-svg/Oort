@@ -1,3 +1,4 @@
+use crate::ipc::links::Action as LinkAction;
 use crate::config::Config;
 use crate::db::DeliveryStatus;
 use crate::fastops::securezero;
@@ -414,6 +415,10 @@ struct TamperModalState {
 /// Bus 5 — Presentation & Motion state.
 /// Isolated from cryptography (Bus 1), database handles (Bus 2), and networking (Bus 3).
 pub struct ChatUi {
+    link_review: Option<(String,bool)>,
+    link_error: Option<String>,
+    link_poll: Option<Instant>,
+    waiting_for: Vec<[u8;32]>,
     profile_active: bool,
     remember_name: bool,
     focus_chat: bool,
@@ -455,6 +460,7 @@ pub struct ChatUi {
 impl Default for ChatUi {
     fn default() -> Self {
         Self {
+            link_review: None, link_error: None, link_poll: None, waiting_for: Vec::new(),
             profile_active: false,
             remember_name: false,
             focus_chat: false,
@@ -496,6 +502,76 @@ impl Default for ChatUi {
 }
 
 impl ChatUi {
+    pub fn can_open_link(&self) -> bool { self.link_review.is_none() }
+
+    pub fn open_link(&mut self, uri: String) {
+        self.link_error = None;
+        self.link_review = Some((uri, false));
+    }
+
+    fn review_invite(&mut self, ui: &mut egui::Ui, bridge: &ScreenBridge) {
+        let Some((uri, returning)) = self.link_review.clone() else { return; };
+        let parsed = crate::ipc::links::parse(&uri);
+        let mut decision = None;
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(OCHRE_STONE).inner_margin(20))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(((ui.available_height()-390.0)*0.45).max(0.0));
+                    ui.vertical_centered(|ui| {
+                        egui::Frame::NONE.fill(CHALK_PEBBLE).corner_radius(24).inner_margin(24)
+                            .show(ui, |ui| {
+                                ui.set_max_width(380.0);
+                                if let Ok(inv) = &parsed {
+                                    let name = inv.nickname_hint.as_deref().filter(|s| !s.trim().is_empty()).unwrap_or("Someone");
+                                    avatar(ui, name);
+                                    ui.add_space(12.0);
+                                    ui.heading(if returning { format!("{name} accepted your invitation") }
+                                        else { format!("{name} wants to chat") });
+                                    ui.add_space(10.0);
+                                    ui.label(if returning { "Expecting this person? Confirm to save them and open your chat." }
+                                        else { "Accept to save this friend and send them your name and Oort address. They’ll confirm on their end." });
+                                    ui.add_space(10.0);
+                                    ui.small("Names can be copied. Check the address with your friend.");
+                                    ui.monospace(&inv.destination);
+                                    ui.add_space(18.0);
+                                    let label = if returning { "Confirm connection" } else { "Accept invitation" };
+                                    if ui.add_sized([210.0,42.0], egui::Button::new(egui::RichText::new(label).color(WARM_CREAM))
+                                        .fill(MUTED_CLAY_OCHRE)).clicked() { decision = Some(true); }
+                                } else {
+                                    ui.heading("This invitation didn’t open");
+                                    ui.label("Ask your friend for a fresh link and try again.");
+                                }
+                                if let Some(err) = &self.link_error { ui.label(err.as_str()); }
+                                if ui.button(if parsed.is_ok() { "Decline" } else { "Close" }).clicked() { decision = Some(false); }
+                            });
+                    });
+                });
+            });
+        let Some(yes) = decision else { return; };
+        if returning || yes {
+            let action = if returning { LinkAction::Decide(uri,yes) } else { LinkAction::Accept(uri,self.my_nickname.clone()) };
+            match bridge.vault_request(VaultRequest::Links(action)) {
+                Ok(VaultResponse::Ok) => {}
+                Ok(VaultResponse::Error(e)) => { self.link_error = Some(e); return; }
+                _ => { self.link_error = Some("Couldn’t reach Oort. Try again.".into()); return; }
+            }
+        }
+        self.link_review = None;
+        self.link_error = None;
+        self.link_poll = None;
+        if yes && let Ok(inv) = parsed {
+            if !returning { self.waiting_for.push(inv.signing_public); }
+            self.add_peer_uri.clear();
+            self.add_peer_nickname.clear();
+            self.search.clear();
+            self.refresh_contacts(bridge);
+            if let Some(idx) = self.peers.iter().position(|p| p.signing_public == inv.signing_public) {
+                self.switch_chat(idx);
+            }
+        }
+        ui.ctx().request_repaint();
+    }
+
     /// Installs the Ochre-Tinted Stone base visuals on the egui context.
     pub fn apply_theme(ctx: &egui::Context) {
         let mut visuals = egui::Visuals::light();
@@ -587,6 +663,29 @@ impl ChatUi {
         }
 
         let lang = config.language;
+        if !self.has_pending_tamper_modal() {
+            if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
+                if self.link_review.is_none() && self.link_poll.is_none_or(|p| p.elapsed() >= Duration::from_secs(3)) {
+                    self.link_poll = Some(Instant::now());
+                    if let Ok(VaultResponse::LinkStatus { request, waiting }) =
+                        bridge.vault_request(VaultRequest::Links(LinkAction::Status)) {
+                        self.waiting_for = waiting;
+                        self.link_review = request.map(|uri| (uri,true));
+                    }
+                }
+                if self.link_review.is_some() {
+                    self.review_invite(ui,bridge);
+                    return None;
+                }
+            } else if self.link_review.is_some() {
+                egui::Panel::top("pending_link").show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Sign in or create your profile to review your invitation.");
+                        if ui.button("Dismiss").clicked() { self.link_review = None; }
+                    });
+                });
+            }
+        }
 
         if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
             if self.contacts_dirty || (self.peers.is_empty() &&
@@ -780,6 +879,10 @@ impl ChatUi {
     }
 
     fn clear_unlocked_state(&mut self) {
+        self.link_review = None;
+        self.link_error = None;
+        self.link_poll = None;
+        self.waiting_for.clear();
         for draft in self.drafts.values_mut() { zeroize_string(draft); }
         self.drafts.clear();
         self.search.clear();
@@ -1629,9 +1732,9 @@ impl ChatUi {
                         .strong()
                         .color(CHARCOAL_SLATE),
                 );
-                ui.label(words(lang, "Both people need to add each other. Paste their invitation here, then share yours.",
-                    "Ambos deben añadirse. Pega su invitación y comparte la tuya.",
-                    "双方都需要添加对方。请粘贴对方的邀请，并分享你的邀请。"));
+                ui.label(words(lang, "Paste a friend’s link to review it. They’ll confirm in Oort.",
+                    "Pega el enlace para revisarlo. Tu amigo confirmará en Oort.",
+                    "粘贴邀请链接进行查看。好友将在 Oort 中确认。"));
                 ui.add_space(6.0);
                 let id = egui::Id::new("friend_invitation_text");
                 if std::mem::take(&mut self.focus_invite) {
@@ -1662,15 +1765,18 @@ impl ChatUi {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                 }
                 ui.add_space(4.0);
+                let modern = self.add_peer_uri.trim().starts_with("oort://i/");
+                if !modern {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.add_peer_nickname)
                         .hint_text(lang.text(TextKey::NicknamePlaceholder))
                         .desired_width(f32::INFINITY),
                 );
                 edit_menu(&field, lang, false);
+                }
                 ui.add_space(6.0);
                 let btn = egui::Button::new(
-                    egui::RichText::new(lang.text(TextKey::AddPeerConfirmButton))
+                    egui::RichText::new(if modern { "Review invitation" } else { lang.text(TextKey::AddPeerConfirmButton) })
                         .size(12.5)
                         .strong()
                         .color(WARM_CREAM),
@@ -1685,6 +1791,12 @@ impl ChatUi {
             });
 
         if save_clicked {
+            let uri = join_invite_lines(&self.add_peer_uri);
+            if uri.starts_with("oort://i/") {
+                self.open_link(uri);
+                ui.ctx().request_repaint();
+                return;
+            }
             match FriendInvite::from_uri(&join_invite_lines(&self.add_peer_uri)) {
                 Ok(invite) => {
                     let nickname = if !self.add_peer_nickname.trim().is_empty() {
@@ -1779,6 +1891,7 @@ impl ChatUi {
                 }
                 if let Some(uri) = &self.generated_invite {
                     ui.add_space(6.0);
+                    ui.label("Send this link privately. When your friend accepts, confirm here in Oort.");
                     let mut short = self.compact_invite.as_deref().unwrap_or(uri);
                     ui.horizontal_wrapped(|ui| {
                         if ui.add_sized([150.0, 36.0], egui::Button::new(
@@ -2047,6 +2160,17 @@ impl ChatUi {
             }
         }
 
+        if self.waiting_for.contains(&self.peers[selected_idx].signing_public) {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(64.0);
+                    ui.heading("Waiting for your friend to confirm");
+                    ui.label("Keep Oort and i2pd running on both Macs. Oort will retry for up to 24 hours.");
+                    ui.label("If you’re still waiting tomorrow, open the invitation again.");
+                });
+            });
+            return;
+        }
         let mut should_send = false;
         egui::Panel::bottom("composer")
             .show_separator_line(false)

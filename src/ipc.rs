@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "links.rs"]
+pub mod links;
+
 use crate::bus::{Bus2Message, Bus3Message, Bus4Message, Bus5Message};
 use crate::config::{Config, TransportConfig};
 use crate::db::{
@@ -270,6 +273,7 @@ pub struct DecryptedMessage {
 /// `Vault` never returns raw secret keys and never signs arbitrary caller-supplied bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultRequest {
+    Links(links::Action),
     Status,
     /// Empty username selects the original, unnumbered vault for login only.
     SelectProfile { username: String, signup: bool },
@@ -378,6 +382,7 @@ impl VaultRequest {
         matches!(
             self,
             Self::Status
+                | Self::Links(links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
                 | Self::StoreInboundCiphertext { .. }
                 | Self::ListMessageDigests { .. }
                 | Self::UpdateDeliveryStatus { .. }
@@ -393,12 +398,14 @@ impl VaultRequest {
         matches!(
             self,
             Self::GetTransportDestination | Self::StoreTransportDestination { .. }
+                | Self::Links(links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
         )
     }
 
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut w = BinWriter::new();
         match self {
+            Self::Links(action) => { w.u8(25); action.encode(&mut w)?; }
             Self::Status => w.u8(1),
             Self::SelectProfile { username, signup } => {
                 w.u8(24);
@@ -622,6 +629,7 @@ impl VaultRequest {
         let mut r = BinReader::new(bytes);
         let tag = r.u8()?;
         let req = match tag {
+            25 => Self::Links(links::Action::decode(&mut r)?),
             1 => Self::Status,
             24 => Self::SelectProfile {
                 username: r.str(128)?,
@@ -776,6 +784,8 @@ impl VaultRequest {
 /// Responses emitted by the isolated `Vault` process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultResponse {
+    LinkPacket { destination: String, packet: Vec<u8> },
+    LinkStatus { request: Option<String>, waiting: Vec<[u8;32]> },
     Ok,
     Status {
         has_vault: bool,
@@ -823,6 +833,16 @@ impl VaultResponse {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut w = BinWriter::new();
         match self {
+            Self::LinkPacket { destination, packet } => {
+                w.u8(17);
+                w.str(destination, 1024)?;
+                w.bytes(packet, 8192)?;
+            }
+            Self::LinkStatus { request, waiting } => {
+                w.u8(18);
+                w.opt_str(request.as_deref(), 4096)?;
+                w.keys32(waiting, 32)?;
+            }
             Self::Ok => w.u8(1),
             Self::Status {
                 has_vault,
@@ -973,6 +993,8 @@ impl VaultResponse {
         let mut r = BinReader::new(bytes);
         let tag = r.u8()?;
         let resp = match tag {
+            17 => Self::LinkPacket { destination: r.str(1024)?, packet: r.bytes(8192)? },
+            18 => Self::LinkStatus { request: r.opt_str(4096)?, waiting: r.keys32(32)? },
             1 => Self::Ok,
             2 => Self::Status {
                 has_vault: r.bool()?,
@@ -1101,6 +1123,7 @@ impl VaultResponse {
 /// `Launcher` never relays messages between `Screen`, `Network`, and `Vault`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMessage {
+    OpenInvite(String),
     ShowTamperPrompt { reason: String, keys_wiped: bool },
     OwnerDecision(TamperDecision),
     IntegrityAlert { detail: String },
@@ -1128,6 +1151,7 @@ impl ControlMessage {
                 w.u8(3);
                 w.str(detail, 2_048)?;
             }
+            Self::OpenInvite(uri) => { w.u8(6); w.str(uri, 4096)?; }
             Self::ScreenClosing => w.u8(4),
             Self::Shutdown => w.u8(5),
         }
@@ -1150,6 +1174,7 @@ impl ControlMessage {
             3 => Self::IntegrityAlert {
                 detail: r.str(2_048)?,
             },
+            6 => Self::OpenInvite(r.str(4096)?),
             4 => Self::ScreenClosing,
             5 => Self::Shutdown,
             _ => return Err(invalid_data("unknown control message tag")),
@@ -1311,6 +1336,7 @@ impl VaultService {
         }
 
         match req {
+            VaultRequest::Links(action) => (self.link_action(action).unwrap_or_else(VaultResponse::Error), true),
             VaultRequest::SelectProfile { username, signup } => {
                 let response = match self.select_profile(&username, signup) {
                     Ok(()) => VaultResponse::Ok,
@@ -3230,6 +3256,18 @@ pub fn run_launcher() -> io::Result<()> {
     forward_bus5_prompts(&mut bus5_rx, &mut l2s_w);
     let mut last_audit = Instant::now();
 
+    let (invite_tx, mut invite_rx) = mpsc::channel::<String>(4);
+    if env::args().any(|arg| arg == "--desktop-links") {
+        thread::Builder::new().name("oortlinks".into()).spawn(move || {
+            let mut input = io::stdin().lock();
+            while let Ok(Some(bytes)) = read_frame(&mut input) {
+                if bytes.len() <= 4096 && let Ok(uri) = String::from_utf8(bytes) {
+                    let _ = invite_tx.try_send(uri);
+                }
+            }
+        })?;
+    }
+
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(16);
     thread::Builder::new()
         .name("oortctrl".to_owned())
@@ -3261,8 +3299,13 @@ pub fn run_launcher() -> io::Result<()> {
                     guard_children.shutdown_all();
                     return Ok(());
                 }
-                ControlMessage::ShowTamperPrompt { .. } => {}
+                ControlMessage::ShowTamperPrompt { .. } | ControlMessage::OpenInvite(_) => {}
             }
+        }
+
+        if !guard.is_lockout_active() && let Ok(uri) = invite_rx.try_recv() {
+            let frame = ControlMessage::OpenInvite(uri).encode()?;
+            write_frame(&mut l2s_w, &frame)?;
         }
 
         if !guard.is_lockout_active() && last_audit.elapsed() >= Duration::from_secs(2) {
@@ -3477,6 +3520,7 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
             };
 
         let mut local_signing_pk: Option<[u8; 32]> = None;
+        let mut link_acks = HashSet::new();
         let mut seen_outbox: HashSet<([u8; 32], String)> = HashSet::new();
         let mut last_session_attempt: Option<Instant> = None;
         let mut logged_sam_waiting = false;
@@ -3489,7 +3533,9 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
         loop {
             tokio::select! {
                 Some(bus4_msg) = bus4_rx.recv() => {
-                    let _ = sync.handle_bus_message(bus4_msg).await;
+                    if !links::handle_transport(&bus4_msg, &vault_tx, &bus3_tx, &mut link_acks).await {
+                        let _ = sync.handle_bus_message(bus4_msg).await;
+                    }
                 }
                 Some(bus2_msg) = bus2_rx.recv() => {
                     let req = match bus2_msg {
@@ -3622,6 +3668,9 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
                         }
                     }
 
+                    if session_active.load(Ordering::SeqCst) {
+                        links::send_due(&vault_tx, &bus3_tx, &mut link_acks).await;
+                    }
                     if let Some(local_pk) = local_signing_pk {
                         match vault_call(&vault_tx, VaultRequest::GetAuthorizedPeers).await {
                             Ok(VaultResponse::AuthorizedPeers(peers)) => {
@@ -3678,6 +3727,7 @@ pub struct ScreenBridge {
     vault_pipe: Mutex<ScreenVaultPipe>,
     launcher_tx: Option<Mutex<File>>,
     control_rx: mpsc::Receiver<Bus5Message>,
+    invites: mpsc::Receiver<String>,
 }
 
 impl ScreenBridge {
@@ -3689,11 +3739,16 @@ impl ScreenBridge {
         apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref())?;
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let (invite_tx, invites) = mpsc::channel(4);
         let mut reader = launcher_rx_file;
         thread::Builder::new()
             .name("oortscreenctrl".to_owned())
             .spawn(move || {
                 while let Ok(Some(raw)) = read_frame(&mut reader) {
+                    if let Ok(ControlMessage::OpenInvite(uri)) = ControlMessage::decode(&raw) {
+                        let _ = invite_tx.try_send(uri);
+                        continue;
+                    }
                     if let Ok(ControlMessage::ShowTamperPrompt { reason, keys_wiped }) =
                         ControlMessage::decode(&raw)
                     {
@@ -3714,6 +3769,7 @@ impl ScreenBridge {
             }),
             launcher_tx: Some(Mutex::new(launcher_tx_file)),
             control_rx: ctrl_rx,
+            invites,
         })
     }
 
@@ -3753,7 +3809,12 @@ impl ScreenBridge {
             vault_pipe: Mutex::new(pipe),
             launcher_tx: None,
             control_rx: bus5_rx,
+            invites: mpsc::channel(1).1,
         })
+    }
+
+    pub fn next_invite(&mut self) -> Option<String> {
+        self.invites.try_recv().ok()
     }
 
     pub fn try_recv_control(&mut self) -> Option<Bus5Message> {

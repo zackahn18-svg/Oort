@@ -390,6 +390,11 @@ impl LocalStore {
             PRAGMA synchronous = NORMAL;
             PRAGMA secure_delete = ON;
 
+            CREATE TABLE IF NOT EXISTS invitations (
+                slot INTEGER PRIMARY KEY CHECK(slot=1),
+                sealed BLOB NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS contacts (
                 id TEXT PRIMARY KEY NOT NULL,
                 nonce BLOB NOT NULL,
@@ -832,6 +837,15 @@ impl LocalStore {
             ],
         )?;
         Ok(changed == 1)
+    }
+
+    pub fn invitation_state(&self) -> Result<Option<Vec<u8>>, DbError> {
+        Ok(self.conn.query_row("SELECT sealed FROM invitations WHERE slot=1", [], |r| r.get(0)).optional()?)
+    }
+
+    pub fn save_invitation_state(&self, sealed: &[u8]) -> Result<(), DbError> {
+        self.conn.execute("INSERT OR REPLACE INTO invitations(slot,sealed) VALUES(1,?1)", [sealed])?;
+        Ok(())
     }
 
     /// Returns the encrypted SAMv3 transport destination stored in slot 1, if present.
