@@ -785,7 +785,7 @@ impl VaultRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultResponse {
     LinkPacket { destination: String, packet: Vec<u8> },
-    LinkStatus { request: Option<String>, waiting: Vec<[u8;32]> },
+    LinkStatus { requests: Vec<String>, waiting: Vec<[u8;32]> },
     Ok,
     Status {
         has_vault: bool,
@@ -838,9 +838,11 @@ impl VaultResponse {
                 w.str(destination, 1024)?;
                 w.bytes(packet, 8192)?;
             }
-            Self::LinkStatus { request, waiting } => {
+            Self::LinkStatus { requests, waiting } => {
                 w.u8(18);
-                w.opt_str(request.as_deref(), 4096)?;
+                if requests.len() > 12 { return Err(invalid_data("too many requests")); }
+                w.u8(requests.len() as u8);
+                for uri in requests { w.str(uri,4096)?; }
                 w.keys32(waiting, 32)?;
             }
             Self::Ok => w.u8(1),
@@ -994,7 +996,13 @@ impl VaultResponse {
         let tag = r.u8()?;
         let resp = match tag {
             17 => Self::LinkPacket { destination: r.str(1024)?, packet: r.bytes(8192)? },
-            18 => Self::LinkStatus { request: r.opt_str(4096)?, waiting: r.keys32(32)? },
+            18 => {
+                let count = r.u8()?;
+                if count > 12 { return Err(invalid_data("too many requests")); }
+                let mut requests = Vec::new();
+                for _ in 0..count { requests.push(r.str(4096)?); }
+                Self::LinkStatus { requests, waiting: r.keys32(32)? }
+            },
             1 => Self::Ok,
             2 => Self::Status {
                 has_vault: r.bool()?,

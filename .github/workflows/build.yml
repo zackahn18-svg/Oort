@@ -58,9 +58,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>org.oort.messenger</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>0.2.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>0.2.0</string>
             <key>CFBundleExecutable</key>
             <string>links</string>
             <key>CFBundleURLTypes</key>
@@ -81,14 +81,25 @@ jobs:
           plutil -lint dist/dmgroot/Oort.app/Contents/Info.plist
           codesign --force --sign - dist/dmgroot/Oort.app
           codesign --verify --deep --strict dist/dmgroot/Oort.app
+          python3 - <<'PY'
+          import pathlib, plistlib
+          root = pathlib.Path("dist/dmgroot/Oort.app/Contents")
+          info = plistlib.loads((root / "Info.plist").read_bytes())
+          assert info["CFBundleExecutable"] == "links"
+          assert "oort" in info["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+          binary = (root / "MacOS/oort").read_bytes()
+          for label in ["Oort 0.2", "Copy invite link", "Paste an invitation", "Confirm connection"]:
+              assert label.encode() in binary, label
+          assert b"Copy for older Oort" not in binary
+          PY
           ln -s /Applications dist/dmgroot/Applications
-          hdiutil create -volname "Oort" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort.dmg
+          hdiutil create -volname "Oort 0.2 Friends" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort-0.2-Friends.dmg
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
         with:
-          name: macos
-          path: dist/Oort.dmg
+          name: macos-friends-0.2
+          path: dist/Oort-0.2-Friends.dmg
 
   fedora:
     name: Fedora (RPM)

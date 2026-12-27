@@ -198,7 +198,7 @@ impl VaultService {
         let mut q = self.read_links(now)?;
         match action {
             Action::Status => return Ok(VaultResponse::LinkStatus {
-                request: q.inbox.iter().find(|o| !o.declined).map(|o| o.uri.clone()),
+                requests: q.inbox.iter().filter(|o| !o.declined).take(12).map(|o| o.uri.clone()).collect(),
                 waiting: q.replies.iter().map(|r| r.recipient).collect(),
             }),
             Action::Accept(uri, name) => {
@@ -340,9 +340,15 @@ mod tests {
         let q = a.read_links(unix_now_secs()).unwrap();
         assert_eq!(q.inbox.len(),1);
         assert!(a.load_decrypted_contacts().unwrap().is_empty());
+        assert_eq!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus {
+            requests: vec![q.inbox[0].uri.clone()], waiting: vec![]
+        });
         let approve = Links(Action::Decide(q.inbox[0].uri.clone(),true));
         assert!(matches!(call(&mut a,Network,approve.clone()),VaultResponse::Error(_)));
         assert_eq!(call(&mut a,Screen,approve),VaultResponse::Ok);
+        assert_eq!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus {
+            requests: vec![], waiting: vec![]
+        });
         assert_eq!(a.load_decrypted_contacts().unwrap()[0].nickname,"Bob");
         assert_eq!(call(&mut a,Network,receive("bob.b32.i2p")),VaultResponse::Ok);
         assert_eq!(call(&mut b,Network,Links(Action::Delivered(*blake3::hash(&packet).as_bytes()))),VaultResponse::Ok);
