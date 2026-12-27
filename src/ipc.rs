@@ -271,6 +271,8 @@ pub struct DecryptedMessage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultRequest {
     Status,
+    /// Empty username selects the original, unnumbered vault for login only.
+    SelectProfile { username: String, signup: bool },
     CreateVault {
         passphrase: Vec<u8>,
         keyfile: Option<Vec<u8>>,
@@ -398,6 +400,11 @@ impl VaultRequest {
         let mut w = BinWriter::new();
         match self {
             Self::Status => w.u8(1),
+            Self::SelectProfile { username, signup } => {
+                w.u8(24);
+                w.str(username, 128)?;
+                w.bool(*signup);
+            }
             Self::CreateVault {
                 passphrase,
                 keyfile,
@@ -616,6 +623,10 @@ impl VaultRequest {
         let tag = r.u8()?;
         let req = match tag {
             1 => Self::Status,
+            24 => Self::SelectProfile {
+                username: r.str(128)?,
+                signup: r.bool()?,
+            },
             2 => Self::CreateVault {
                 passphrase: r.bytes(MAX_PASS_BYTES)?,
                 keyfile: r.opt_bytes(MAX_KEYFILE_BYTES)?,
@@ -1151,6 +1162,8 @@ impl ControlMessage {
 /// Isolated Bus 1 + Bus 2 service executed inside the `Vault` child process.
 /// Enforces caller-scoped allowlists and never exposes secret keys or arbitrary signing.
 pub struct VaultService {
+    root: Option<PathBuf>,
+    session_started: bool,
     enclave: VaultEnclave,
     store: Option<LocalStore>,
     header_path: Option<PathBuf>,
@@ -1165,11 +1178,64 @@ impl VaultService {
     ) -> Self {
         let header = header_path.as_deref().and_then(load_vault_header);
         Self {
+            root: header_path.as_ref().and_then(|p| p.parent()).map(Path::to_owned),
+            session_started: false,
             enclave: VaultEnclave::new(tarpit),
             store,
             header_path,
             header,
         }
+    }
+
+    // Resolve names only inside Vault. Never accept paths from Screen. Once keys have
+    // been used, the network process belongs to this identity until the app exits.
+    fn select_profile(&mut self, username: &str, signup: bool) -> Result<(), String> {
+        if self.session_started || self.enclave.is_unlocked() {
+            return Err("Reopen Oort to use a different account.".into());
+        }
+        let root = self.root.as_ref().ok_or("Oort can't find your local storage folder.")?;
+        let name = username.trim();
+        if name.chars().count() > 32 || name.chars().any(char::is_control) {
+            return Err("Choose a username of up to 32 characters.".into());
+        }
+        let dir = if name.is_empty() {
+            if signup {
+                return Err("Choose a username first.".into());
+            }
+            root.clone()
+        } else {
+            let key = blake3::hash(name.to_lowercase().as_bytes()).to_hex();
+            root.join(format!("profile-{key}"))
+        };
+        if dir.is_symlink() {
+            return Err("Oort needs a local profile folder.".into());
+        }
+        let path = dir.join(VAULT_HEADER_FILENAME);
+        let database = dir.join("oort.sqlite");
+        if path.is_symlink() || database.is_symlink() {
+            return Err("Oort can't open linked profile files.".into());
+        }
+        if signup && path.exists() {
+            return Err("That username is already on this device. Log in or choose another.".into());
+        }
+        if !signup && !path.exists() {
+            return Err(if name.is_empty() {
+                "No original account found. Enter your username or choose Sign up."
+            } else {
+                "No account with that username on this device. Check the name or choose Sign up."
+            }.into());
+        }
+        let header = if signup {
+            None
+        } else {
+            Some(load_vault_header(&path).ok_or("Oort couldn't read this account. Your files are unchanged.")?)
+        };
+        let store = LocalStore::open_at(&database)
+            .map_err(|e| format!("Couldn't open local chat storage: {e}"))?;
+        self.store = Some(store);
+        self.header_path = Some(path);
+        self.header = header;
+        Ok(())
     }
 
     fn persist_ratchet(&self, peer_id: &str) -> Result<(), String> {
@@ -1245,9 +1311,23 @@ impl VaultService {
         }
 
         match req {
+            VaultRequest::SelectProfile { username, signup } => {
+                let response = match self.select_profile(&username, signup) {
+                    Ok(()) => VaultResponse::Ok,
+                    Err(message) => VaultResponse::Error(message),
+                };
+                (response, true)
+            }
             VaultRequest::Status => {
                 let has_vault =
                     self.header.is_some() || self.header_path.as_ref().is_some_and(|p| p.exists());
+                let has_vault = has_vault || (caller == VaultCaller::Screen &&
+                    self.root.as_ref().is_some_and(|root| {
+                        fs::read_dir(root).is_ok_and(|entries| entries.flatten().any(|entry| {
+                            entry.file_name().to_string_lossy().starts_with("profile-")
+                                && entry.path().join(VAULT_HEADER_FILENAME).is_file()
+                        }))
+                    }));
                 let unlocked = self.enclave.is_unlocked();
                 let signing_public = self.enclave.signing_public_key().ok();
                 let x25519_public = self.enclave.x25519_public_key().ok();
@@ -1306,6 +1386,7 @@ impl VaultService {
                                 true,
                             );
                         }
+                        self.session_started = true;
                         self.header = Some(header);
                         let totp_setup_secret = totp_secret.as_ref().map(|s| *s.as_array());
                         drop(totp_secret);
@@ -1360,6 +1441,7 @@ impl VaultService {
                 }
                 match res {
                     Ok(()) => {
+                        self.session_started = true;
                         if let Some(store) = self.store.as_ref()
                             && let Ok(ratchets) = store.list_ratchets()
                         {
@@ -4202,6 +4284,55 @@ mod tests {
             VaultRequest::decode(&req.encode().expect("enc")).expect("dec"),
             req
         );
+    }
+
+    #[test]
+    fn named_profiles_create_reopen_and_preserve_original() {
+        let dir = env::temp_dir().join(format!("oortprofiles{}{}", std::process::id(), unix_now_secs()));
+        let path = dir.join(VAULT_HEADER_FILENAME);
+        let open = || VaultService::new(test_tarpit(), None, Some(path.clone()));
+        let select = |name: &str, signup| VaultRequest::SelectProfile {
+            username: name.into(), signup,
+        };
+        let screen = |svc: &mut VaultService, request: VaultRequest| {
+            let bytes = request.encode().unwrap();
+            svc.handle_request(VaultCaller::Screen, VaultRequest::decode(&bytes).unwrap()).0
+        };
+        let create = || VaultRequest::CreateVault {
+            passphrase: b"my test phrase".to_vec(), keyfile: None, enable_totp: false,
+        };
+        let login = |pw: &[u8]| VaultRequest::UnlockVault {
+            passphrase: pw.to_vec(), keyfile: None, totp_code: None, unix_secs: unix_now_secs(),
+        };
+        let identity = |r| match r {
+            VaultResponse::VaultIdentity { signing_public, .. } => signing_public,
+            other => panic!("expected login success, got {other:?}"),
+        };
+        let original = identity(screen(&mut open(), create()));
+        let saved = fs::read(&path).unwrap();
+        let mut first = open();
+        assert!(matches!(first.handle_request(VaultCaller::Network, select("Fern", true)).0,
+            VaultResponse::Error(_)));
+        assert_eq!(screen(&mut first, select("Fern", true)), VaultResponse::Ok);
+        let fern = identity(screen(&mut first, create()));
+        assert_ne!(fern, original);
+        assert_eq!(screen(&mut first, VaultRequest::LockVault), VaultResponse::Ok);
+        assert!(matches!(screen(&mut first, select("Other", true)), VaultResponse::Error(_)));
+        assert_eq!(identity(screen(&mut first, login(b"my test phrase"))), fern);
+        drop(first);
+        let mut second = open();
+        assert!(matches!(screen(&mut second, select(" fern ", true)), VaultResponse::Error(_)));
+        assert!(matches!(screen(&mut second, select("missing", false)), VaultResponse::Error(_)));
+        assert_eq!(screen(&mut second, select("FERN", false)), VaultResponse::Ok);
+        assert!(matches!(screen(&mut second, login(b"wrong")), VaultResponse::Error(_)));
+        assert_eq!(identity(screen(&mut second, login(b"my test phrase"))), fern);
+        drop(second);
+        let mut legacy = open();
+        assert_eq!(screen(&mut legacy, select("", false)), VaultResponse::Ok);
+        assert_eq!(identity(screen(&mut legacy, login(b"my test phrase"))), original);
+        drop(legacy);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

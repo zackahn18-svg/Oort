@@ -358,6 +358,7 @@ struct TamperModalState {
 /// Bus 5 — Presentation & Motion state.
 /// Isolated from cryptography (Bus 1), database handles (Bus 2), and networking (Bus 3).
 pub struct ChatUi {
+    profile_active: bool,
     remember_name: bool,
     focus_chat: bool,
     search: String,
@@ -393,6 +394,7 @@ pub struct ChatUi {
 impl Default for ChatUi {
     fn default() -> Self {
         Self {
+            profile_active: false,
             remember_name: false,
             focus_chat: false,
             search: String::new(),
@@ -509,10 +511,7 @@ impl ChatUi {
 
         if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
             self.render_sidebar(ui, lang, time_secs, intensity, bridge);
-            if matches!(self.vault_state, VaultUiState::Locked) {
-                self.my_nickname = config.ui.display_name.clone();
-                self.remember_name = !self.my_nickname.is_empty();
-            }
+
         }
 
         if let Some(reason) = self.tamper_banner.clone() {
@@ -581,8 +580,9 @@ impl ChatUi {
                 local_destination,
                 ..
             }) => {
-                self.apply_local_destination(local_destination);
                 if unlocked && let (Some(sig), Some(x)) = (signing_public, x25519_public) {
+                    self.profile_active = true;
+                    self.apply_local_destination(local_destination);
                     self.vault_state = VaultUiState::Unlocked {
                         signing_public: sig,
                         x25519_public: x,
@@ -1036,6 +1036,8 @@ impl ChatUi {
                 ui.separator();
                 ui.add_space(10.0);
 
+                ui.label(words(lang, "Emergency deletion covers the original account and settings only. Named accounts are excluded.",
+                    "El borrado solo afecta a la cuenta original y los ajustes.", "紧急删除仅适用于原始账号和设置。"));
                 // Explicit two-step hardware-owner confirmation before enabling destructive wipe.
                 ui.checkbox(
                     &mut wipe_armed,
@@ -1089,7 +1091,34 @@ impl ChatUi {
         }
     }
 
+    fn change_auth_mode(&mut self, signup: bool) {
+        if self.profile_active { return; }
+        zeroize_string(&mut self.passphrase_input);
+        zeroize_string(&mut self.confirm_passphrase_input);
+        zeroize_string(&mut self.totp_input);
+        self.enable_totp = false;
+        self.status_error = None;
+        self.my_nickname.clear();
+        self.remember_name = false;
+        self.vault_state = if signup { VaultUiState::NeedsSetup } else { VaultUiState::Locked };
+    }
+
+    fn choose_profile(&mut self, bridge: &ScreenBridge, signup: bool) -> bool {
+        if self.profile_active { return !signup; }
+        let result = bridge.vault_request(VaultRequest::SelectProfile {
+            username: self.my_nickname.trim().to_owned(),
+            signup,
+        });
+        self.status_error = match result {
+            Ok(VaultResponse::Ok) => None,
+            Ok(VaultResponse::Error(e)) => Some(e),
+            _ => Some("Oort lost contact with local storage. Quit and reopen the app.".into()),
+        };
+        self.status_error.is_none()
+    }
+
     fn welcome(&mut self, ui: &mut egui::Ui, lang: Language, setup: bool, motion: f32) -> bool {
+        let mut switch = false;
         let mut submit = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(OCHRE_STONE).inner_margin(16))
@@ -1103,26 +1132,57 @@ impl ChatUi {
                             .show(ui, |ui| {
                                 ui.set_width(width);
                                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    river(ui, 104.0, motion);
-                                    ui.add_space(10.0);
-                                    ui.label(egui::RichText::new("Oort").color(MUTED_CLAY_OCHRE).strong().size(16.0));
-                                    let title = if setup { TextKey::VaultCreateTitle } else { TextKey::VaultUnlockTitle };
-                                    ui.label(egui::RichText::new(lang.text(title)).size(26.0).strong());
-                                    ui.label(egui::RichText::new(if setup {
-                                        words(lang, "Pick a name for your invites. A nickname is perfect.",
-                                            "Elige un apodo para tus invitaciones.", "给邀请选一个昵称。")
+                                    let signup = words(lang, "Sign up", "Registrarse", "注册");
+                                    let login = words(lang, "Log in", "Iniciar sesión", "登录");
+                                    if !self.profile_active {
+                                        ui.horizontal(|ui| {
+                                            let half = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                                            for (mode, label) in [(false, login), (true, signup)] {
+                                                let active = setup == mode;
+                                                let ink = if active { WARM_CREAM } else { MUTED_CLAY_OCHRE };
+                                                let fill = if active { MUTED_CLAY_OCHRE } else { WEATHERED_SANDSTONE };
+                                                let button = egui::Button::new(egui::RichText::new(label)
+                                                    .strong().size(15.0).color(ink))
+                                                    .fill(fill).corner_radius(16)
+                                                    .min_size(egui::vec2(half, 36.0));
+                                                if ui.add(button).clicked() && !active {
+                                                    switch = true;
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(6.0);
+                                    }
+                                    if ui.available_width() > 300.0 && ui.ctx().content_rect().height() > 575.0 {
+                                        river(ui, 78.0, motion);
+                                    }
+                                    ui.add_space(5.0);
+                                    let title = if setup {
+                                        words(lang,"Join Oort","Únete a Oort","加入 Oort")
+                                    } else { lang.text(TextKey::VaultUnlockTitle) };
+                                    ui.label(egui::RichText::new(title).size(25.0).strong());
+                                    if self.profile_active {
+                                        ui.label(words(lang,"Unlock this session. Reopen Oort to switch accounts.",
+                                            "Vuelve a abrir Oort para cambiar de cuenta.","重新打开 Oort 可切换账号。"));
                                     } else {
-                                        words(lang,"Your chats are right here on this device.",
-                                            "Tus chats están en este dispositivo.", "聊天记录就在这台设备上。")
-                                    }).color(DUSTY_UMBER));
-                                    ui.add_space(8.0);
-                                    ui.label(words(lang,"Display name · shown in invites","Nombre en las invitaciones","邀请中显示的昵称"));
-                                    ui.add(egui::TextEdit::singleline(&mut self.my_nickname)
-                                        .hint_text(words(lang,"Your nickname","Tu apodo","昵称"))
-                                        .char_limit(32).desired_width(f32::INFINITY));
-                                    ui.checkbox(&mut self.remember_name,words(lang,
-                                        "Remember in plain text on this device",
-                                        "Guardar sin cifrar en este dispositivo","在本机以明文记住昵称"));
+                                        let hint = if setup {
+                                            words(lang,"Create a separate account on this device. Your username will appear in invitations.",
+                                                "Crea una cuenta local. Tu nombre aparecerá en las invitaciones.","创建独立的本地账号。用户名会出现在邀请中。")
+                                        } else {
+                                            words(lang,"Used Oort before usernames? Leave the username blank to open your original chats.",
+                                                "Si usabas Oort sin nombre, deja el usuario vacío.","旧版账号请留空用户名。")
+                                        };
+                                        ui.label(egui::RichText::new(hint).color(DUSTY_UMBER));
+                                        ui.add_space(5.0);
+                                        ui.label(words(lang,"Username","Usuario","用户名"));
+                                        let name = ui.add(egui::TextEdit::singleline(&mut self.my_nickname)
+                                            .hint_text(if setup { words(lang,"Pick a username","Elige un nombre","选择用户名") }
+                                                else { words(lang,"Your username","Tu usuario","用户名") })
+                                            .char_limit(32).desired_width(f32::INFINITY));
+                                        edit_menu(&name, lang, false);
+                                        ui.checkbox(&mut self.remember_name,words(lang,
+                                            "Remember username on this device (unencrypted)",
+                                            "Guardar usuario sin cifrar en este dispositivo","在本机以明文记住用户名"));
+                                    }
                                     ui.add_space(5.0);
                                     ui.label(lang.text(TextKey::PassphraseLabel));
                                     let pw = ui.add(egui::TextEdit::singleline(&mut self.passphrase_input)
@@ -1151,8 +1211,8 @@ impl ChatUi {
                                         ui.colored_label(MUTED_TERRACOTTA,err.as_str());
                                     }
                                     ui.add_space(9.0);
-                                    let label = if setup { TextKey::CreateVaultButton } else { TextKey::UnlockVaultButton };
-                                    if ui.add(egui::Button::new(egui::RichText::new(lang.text(label))
+                                    let label = if setup { words(lang,"Create account","Crear cuenta","创建账号") } else { login };
+                                    if ui.add(egui::Button::new(egui::RichText::new(label)
                                         .size(16.0).strong().color(WARM_CREAM))
                                         .fill(MUTED_CLAY_OCHRE).corner_radius(20)
                                         .min_size(egui::vec2(width,42.0))).clicked() { submit = true; }
@@ -1161,14 +1221,24 @@ impl ChatUi {
                     });
                 });
             });
+        if switch {
+            self.change_auth_mode(!setup);
+            return false;
+        }
+        if submit && self.passphrase_input.is_empty() {
+            self.status_error = Some(words(lang,"Enter a passphrase.","Escribe una contraseña.","请输入口令。").into());
+            return false;
+        }
         if submit && setup && self.my_nickname.trim().is_empty() {
-            self.status_error = Some(words(lang,"Choose a nickname first.","Elige un apodo.","请先输入昵称。").to_owned());
+            self.status_error = Some(words(lang,"Choose a username first.","Elige un apodo.","请先输入昵称。").to_owned());
             return false;
         }
         submit
     }
 
     fn remember_profile(&mut self, config: &mut Config) {
+        if self.profile_active { return; }
+        self.profile_active = true;
         self.my_nickname = self.my_nickname.trim().to_owned();
         let name = if self.remember_name { self.my_nickname.clone() } else { String::new() };
         if config.ui.display_name != name {
@@ -1201,15 +1271,12 @@ impl ChatUi {
     fn render_vault_setup_view(&mut self, ui: &mut egui::Ui, lang: Language, bridge: &ScreenBridge, config: &mut Config, motion:f32) {
         if self.welcome(ui,lang,true,motion) {
 
-            if self.passphrase_input.is_empty() {
-                self.status_error = Some("Passphrase cannot be empty.".to_owned());
-                return;
-            }
             if self.passphrase_input != self.confirm_passphrase_input {
                 self.status_error = Some("Passphrases do not match.".to_owned());
                 zeroize_string(&mut self.confirm_passphrase_input);
                 return;
             }
+            if !self.choose_profile(bridge, true) { return; }
             let passphrase = self.passphrase_input.as_bytes().to_vec();
             zeroize_string(&mut self.passphrase_input);
             zeroize_string(&mut self.confirm_passphrase_input);
@@ -1261,6 +1328,7 @@ impl ChatUi {
                 zeroize_string(&mut self.totp_input);
                 return;
             };
+            if !self.choose_profile(bridge, false) { return; }
             let passphrase = self.passphrase_input.as_bytes().to_vec();
             zeroize_string(&mut self.passphrase_input);
             zeroize_string(&mut self.totp_input);
@@ -1285,7 +1353,11 @@ impl ChatUi {
                     self.refresh_contacts(bridge);
                     self.refresh_local_destination(bridge);
                 }
-                Ok(VaultResponse::Error(err)) => self.status_error = Some(err),
+                Ok(VaultResponse::Error(err)) => self.status_error = Some(match err.as_str() {
+                    "invalid passphrase or keyfile" => "That passphrase didn’t work. Check the account and try again.".into(),
+                    "invalid offline TOTP code" => "Enter the current six-digit code for this account.".into(),
+                    _ => err,
+                }),
                 Err(err) => self.status_error = Some(err.to_string()),
                 _ => self.status_error = Some("Unexpected vault response.".to_owned()),
             }
@@ -2191,6 +2263,21 @@ fn delivery_label(lang: Language, status: DeliveryStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signup_is_available_from_login_and_does_not_reuse_credentials() {
+        let mut app = ChatUi::default();
+        app.vault_state = VaultUiState::Locked;
+        app.passphrase_input = "old".into();
+        app.totp_input = "123456".into();
+        app.change_auth_mode(true);
+        assert!(matches!(app.vault_state, VaultUiState::NeedsSetup));
+        assert!(app.passphrase_input.is_empty() && app.totp_input.is_empty());
+        app.confirm_passphrase_input = "new".into();
+        app.change_auth_mode(false);
+        assert!(matches!(app.vault_state, VaultUiState::Locked));
+        assert!(app.confirm_passphrase_input.is_empty());
+    }
 
     #[test]
     fn composer_handles_selection_clipboard_newlines_and_send() {
