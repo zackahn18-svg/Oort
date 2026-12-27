@@ -258,6 +258,48 @@ fn edit_menu(field: &egui::Response, lang: Language, secret: bool) {
     });
 }
 
+// Oort's signed links are ASCII with percent-encoded query values. Allow ample
+// room for pasted formatting beyond the 4 KiB issued by the local vault.
+const INVITE_INPUT_LIMIT: usize = 16_384;
+
+fn join_invite_lines(input: &str) -> String {
+    input.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+}
+
+fn invitation_input(ui: &mut egui::Ui, lang: Language, value: &mut String) -> egui::Response {
+    let response = egui::ScrollArea::vertical()
+        .id_salt("friend_invitation_scroll")
+        .max_height(82.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(value)
+                .id(egui::Id::new("friend_invitation_text"))
+                .hint_text(lang.text(TextKey::InviteUriPlaceholder))
+                .font(egui::TextStyle::Monospace)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                // A sentinel character prevents accepting a truncated prefix.
+                .char_limit(INVITE_INPUT_LIMIT + 1))
+        }).inner;
+    edit_menu(&response, lang, false);
+    let count = value.chars().count();
+    ui.horizontal(|ui| {
+        if count > INVITE_INPUT_LIMIT {
+            ui.colored_label(MUTED_TERRACOTTA, words(lang,
+                "Too long. Paste just the invitation link.",
+                "Pega solo el enlace de invitación.", "请仅粘贴邀请链接。"));
+        } else {
+            ui.label(egui::RichText::new(format!("{count} / {INVITE_INPUT_LIMIT}"))
+                .size(12.0).color(DUSTY_UMBER));
+        }
+        if count > 0 && ui.link(words(lang,"Clear","Borrar","清空")).clicked() {
+            value.clear();
+            response.request_focus();
+        }
+    });
+    response
+}
+
 fn avatar(ui: &mut egui::Ui, name: &str) {
     let (r,_) = ui.allocate_exact_size(egui::vec2(32.0,32.0),egui::Sense::hover());
     let colors = [0xffd59d_u32, 0xb4ead5, 0xe3d7ff, 0xffcbbd];
@@ -1479,12 +1521,7 @@ impl ChatUi {
                         .color(CHARCOAL_SLATE),
                 );
                 ui.add_space(6.0);
-                let field = ui.add(
-                    egui::TextEdit::singleline(&mut self.add_peer_uri)
-                        .hint_text(lang.text(TextKey::InviteUriPlaceholder))
-                        .desired_width(f32::INFINITY),
-                );
-                edit_menu(&field, lang, false);
+                invitation_input(ui, lang, &mut self.add_peer_uri);
                 ui.add_space(4.0);
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.add_peer_nickname)
@@ -1501,13 +1538,15 @@ impl ChatUi {
                 )
                 .fill(MUTED_CLAY_OCHRE)
                 .corner_radius(egui::CornerRadius::same(8));
-                if ui.add(btn).clicked() {
+                let ready = self.add_peer_uri.chars().count() <= INVITE_INPUT_LIMIT
+                    && !self.add_peer_uri.trim().is_empty();
+                if ui.add_enabled(ready, btn).clicked() {
                     save_clicked = true;
                 }
             });
 
         if save_clicked {
-            match FriendInvite::from_uri(self.add_peer_uri.trim()) {
+            match FriendInvite::from_uri(&join_invite_lines(&self.add_peer_uri)) {
                 Ok(invite) => {
                     let nickname = if !self.add_peer_nickname.trim().is_empty() {
                         self.add_peer_nickname.trim().to_owned()
@@ -2277,6 +2316,46 @@ mod tests {
         app.change_auth_mode(false);
         assert!(matches!(app.vault_state, VaultUiState::Locked));
         assert!(app.confirm_passphrase_input.is_empty());
+    }
+
+    #[test]
+    fn invitation_editor_preserves_long_wrapped_signed_links() {
+        use crate::vault::{test_schnorr_public_key, test_schnorr_sign};
+        use crate::sync::invite_signing_transcript;
+        let seed = [17; 32];
+        let pk = test_schnorr_public_key(&seed);
+        let peer = [18; 32];
+        let dest = "friendnode.b32.i2p";
+        let nick = "春".repeat(85);
+        let data = invite_signing_transcript(dest, &pk, &peer, Some(&nick), None);
+        let invite = FriendInvite::new_signed(dest.into(), pk, peer, Some(nick), None,
+            test_schnorr_sign(&seed, &data)).unwrap();
+        let link = invite.to_uri().unwrap();
+        assert!(link.len() > 1024);
+        let wrapped = link.as_bytes().chunks(72)
+            .map(|line| std::str::from_utf8(line).unwrap()).collect::<Vec<_>>().join("\r\n  ");
+        let ctx = egui::Context::default();
+        let mut field = String::new();
+        let mut paste = |text: &str| {
+            field.clear();
+            let input = egui::RawInput {
+                events: vec![egui::Event::Paste(text.into())],
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_width(320.0);
+                ui.memory_mut(|m| m.request_focus(egui::Id::new("friend_invitation_text")));
+                invitation_input(ui, Language::En, &mut field);
+            });
+            output.textures_delta.clear();
+            field.clone()
+        };
+        let normalized = join_invite_lines(&paste(&wrapped));
+        assert_eq!(normalized, link);
+        assert_eq!(FriendInvite::from_uri(&normalized).unwrap(), invite);
+        let long = "a".repeat(INVITE_INPUT_LIMIT);
+        assert_eq!(paste(&long), long);
+        assert!(paste(&"x".repeat(INVITE_INPUT_LIMIT + 50)).len() > INVITE_INPUT_LIMIT);
     }
 
     #[test]
