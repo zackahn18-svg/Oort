@@ -12,6 +12,7 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
+const SHORT_PREFIX: &str = "oort://i/";
 const INVITE_PREFIX: &str = "oort://invite/v1/";
 const INVITE_SIGN_CONTEXT: &[u8] = b"oort.sync.invite.v1";
 const MEMBER_KEY_BIND_CONTEXT: &[u8] = b"oort.sync.keybind.v1";
@@ -291,6 +292,67 @@ impl FriendInvite {
         }
     }
 
+    /// Binary envelope for the same signed fields as v1. No directory or redirect.
+    /// First two bytes are the destination size (zero = packed 32-byte I2P address),
+    /// then address, two public keys, signature, route length, route and nickname.
+    pub fn compact_uri(&self) -> Result<String, SyncError> {
+        use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
+        self.verify_signature()?;
+        let dest = self.destination.as_bytes();
+        let route = self.route_override.as_deref().unwrap_or("").as_bytes();
+        let nick = self.nickname_hint.as_deref().unwrap_or("").as_bytes();
+        if dest.is_empty() || dest.len() > 1024 || route.len() > 256 || nick.len() > 256 {
+            return Err(SyncError::InvalidInviteUri("invalid field length"));
+        }
+        let packed = self.destination.strip_suffix(".b32.i2p")
+            .filter(|s| s.len() == 52 && *s == s.to_ascii_lowercase())
+            .and_then(|s| BASE32_NOPAD.decode(s.to_ascii_uppercase().as_bytes()).ok())
+            .filter(|bytes| bytes.len() == 32);
+        let mut bytes = Vec::new();
+        if let Some(addr) = packed {
+            bytes.extend_from_slice(&[0, 0]);
+            bytes.extend_from_slice(&addr);
+        } else {
+            bytes.extend_from_slice(&(dest.len() as u16).to_be_bytes());
+            bytes.extend_from_slice(dest);
+        }
+        bytes.extend_from_slice(&self.signing_public);
+        bytes.extend_from_slice(&self.x25519_public);
+        bytes.extend_from_slice(&self.signature);
+        bytes.extend_from_slice(&(route.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(route);
+        bytes.extend_from_slice(nick);
+        Ok(format!("{SHORT_PREFIX}{}", BASE64URL_NOPAD.encode(&bytes)))
+    }
+
+    fn from_compact(payload: &str) -> Result<Self, SyncError> {
+        use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
+        let invalid = || SyncError::InvalidInviteUri("incomplete or invalid short invitation");
+        if payload.len() > 2300 { return Err(invalid()); }
+        let bytes = BASE64URL_NOPAD.decode(payload.as_bytes()).map_err(|_| invalid())?;
+        let mut input = bytes.as_slice();
+        let mut take = |n: usize| {
+            let (head, tail) = input.split_at_checked(n).ok_or_else(invalid)?;
+            input = tail;
+            Ok::<_, SyncError>(head)
+        };
+        let size = u16::from_be_bytes(take(2)?.try_into().map_err(|_| invalid())?) as usize;
+        if size > 1024 { return Err(invalid()); }
+        let text = |b: &[u8]| std::str::from_utf8(b).map(str::to_owned).map_err(|_| invalid());
+        let destination = if size == 0 {
+            format!("{}.b32.i2p", BASE32_NOPAD.encode(take(32)?).to_ascii_lowercase())
+        } else { text(take(size)?)? };
+        let signing = take(32)?.try_into().map_err(|_| invalid())?;
+        let x = take(32)?.try_into().map_err(|_| invalid())?;
+        let sig = take(64)?.try_into().map_err(|_| invalid())?;
+        let len = u16::from_be_bytes(take(2)?.try_into().map_err(|_| invalid())?) as usize;
+        if len > 256 { return Err(invalid()); }
+        let route = if len == 0 { None } else { Some(text(take(len)?)?) };
+        if input.len() > 256 { return Err(invalid()); }
+        let nick = if input.is_empty() { None } else { Some(text(input)?) };
+        Self::new_signed(destination, signing, x, nick, route, sig)
+    }
+
     /// Formats the signed invite into a self-contained `oort://invite/v1/...` URI.
     pub fn to_uri(&self) -> Result<String, SyncError> {
         let _ = resolve_route(&self.destination, self.route_override.as_deref(), true)
@@ -328,6 +390,9 @@ impl FriendInvite {
     /// Parses and cryptographically verifies an `oort://invite/v1/...` URI under fail-closed rules.
     pub fn from_uri(raw: &str) -> Result<Self, SyncError> {
         let trimmed = raw.trim();
+        if let Some(payload) = trimmed.strip_prefix(SHORT_PREFIX) {
+            return Self::from_compact(payload);
+        }
         let rest = trimmed
             .strip_prefix(INVITE_PREFIX)
             .ok_or(SyncError::InvalidInviteUri(

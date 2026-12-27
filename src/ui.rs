@@ -234,6 +234,20 @@ fn river(ui: &mut egui::Ui, height: f32, motion: f32) {
     }
 }
 
+// Some integrations deliver the key event without a corresponding paste event.
+// Only read on a fresh user gesture, with a focused editor. Prefer native events.
+#[cfg(any(target_os = "macos", test))]
+fn paste_fallback(events: &mut Vec<egui::Event>, read: impl FnOnce() -> Option<String>) {
+    if events.iter().any(|e| matches!(e, egui::Event::Paste(_))) { return; }
+    let Some(slot) = events.iter_mut().find(|e| matches!(e,
+        egui::Event::Key { key: egui::Key::V, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.command && !modifiers.alt && !modifiers.shift
+    )) else { return; };
+    if let Some(text) = read() {
+        *slot = egui::Event::Paste(text);
+    }
+}
+
 // Keep editing tied to the field that opened the menu. No background clipboard reads.
 fn edit_menu(field: &egui::Response, lang: Language, secret: bool) {
     field.context_menu(|ui| {
@@ -429,6 +443,9 @@ pub struct ChatUi {
     local_destination: Option<String>,
     last_status_poll: Instant,
     generated_invite: Option<String>,
+    compact_invite: Option<String>,
+    focus_invite: bool,
+    copied_notice: Option<Instant>,
     tamper_banner: Option<String>,
     tamper_modal: Option<TamperModalState>,
 }
@@ -465,6 +482,9 @@ impl Default for ChatUi {
             local_destination: None,
             last_status_poll: Instant::now(),
             generated_invite: None,
+            compact_invite: None,
+            focus_invite: false,
+            copied_notice: None,
             tamper_banner: None,
             tamper_modal: None,
         }
@@ -486,6 +506,12 @@ impl ChatUi {
         visuals.selection.bg_fill = egui::Color32::from_rgb(255,198,112);
         visuals.selection.stroke = egui::Stroke::new(1.5, CHARCOAL_SLATE);
         ctx.set_visuals(visuals);
+        #[cfg(target_os = "macos")]
+        ctx.options_mut(|options| {
+            // Allow modest trackpad movement and slower press/release gestures.
+            options.input_options.max_click_dist = options.input_options.max_click_dist.max(10.0);
+            options.input_options.max_click_duration = options.input_options.max_click_duration.max(0.95);
+        });
     }
 
     /// Marks the active chat message list stale so it refreshes from the Vault on the next frame.
@@ -518,6 +544,20 @@ impl ChatUi {
         config: &mut Config,
         bridge: &ScreenBridge,
     ) -> Option<TamperDecision> {
+        #[cfg(target_os = "macos")]
+        if !self.has_pending_tamper_modal() && ui.memory(|m| m.focused().is_some()) {
+            // Do not enter AppKit while holding an egui input lock.
+            let mut events = ui.input(|i| i.events.clone());
+            let mut supplied = false;
+            paste_fallback(&mut events, || {
+                let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).ok()?;
+                supplied = true;
+                Some(text)
+            });
+            if supplied {
+                ui.input_mut(|i| i.events = events);
+            }
+        }
         let intensity = f32::from(config.ui.animation_intensity) / 100.0;
         let (time_secs, dt) = ui.input(|i| (i.time, i.stable_dt));
 
@@ -741,7 +781,8 @@ impl ChatUi {
         self.show_my_invite = false;
         self.add_peer_uri.clear();
         self.add_peer_nickname.clear();
-        self.generated_invite = None;
+        self.generated_invite = None; self.compact_invite = None; self.copied_notice = None;
+        self.focus_invite = false;
     }
 
     fn render_sidebar(
@@ -794,10 +835,11 @@ impl ChatUi {
                             CHALK_PEBBLE
                         })
                         .corner_radius(egui::CornerRadius::same(8))
-                        .min_size(egui::vec2(half, 28.0));
+                        .min_size(egui::vec2(half, 36.0));
                         if ui.add(add_btn).clicked() {
                             self.active_view = ActiveView::Chat;
                             self.show_add_peer = !self.show_add_peer;
+                            self.focus_invite = self.show_add_peer;
                             if self.show_add_peer {
                                 self.show_my_invite = false;
                             }
@@ -818,7 +860,7 @@ impl ChatUi {
                             CHALK_PEBBLE
                         })
                         .corner_radius(egui::CornerRadius::same(8))
-                        .min_size(egui::vec2(half, 28.0));
+                        .min_size(egui::vec2(half, 36.0));
                         if ui.add(inv_btn).clicked() {
                             self.active_view = ActiveView::Chat;
                             self.show_my_invite = !self.show_my_invite;
@@ -1521,7 +1563,34 @@ impl ChatUi {
                         .color(CHARCOAL_SLATE),
                 );
                 ui.add_space(6.0);
-                invitation_input(ui, lang, &mut self.add_peer_uri);
+                let id = egui::Id::new("friend_invitation_text");
+                if std::mem::take(&mut self.focus_invite) {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                let field = invitation_input(ui, lang, &mut self.add_peer_uri);
+                if field.changed() { self.status_error = None; }
+                if ui.add_sized([174.0, 34.0], egui::Button::new(
+                    words(lang,"Paste invitation","Pegar invitación","粘贴邀请"))).clicked() {
+                    field.request_focus();
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Explicit action only. This does not depend on focus surviving
+                        // a context menu, or on a queued viewport paste event.
+                        match arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
+                            Ok(text) if text.trim().starts_with("oort://") => {
+                                self.add_peer_uri = text.chars().take(INVITE_INPUT_LIMIT + 1).collect();
+                                self.status_error = None;
+                            }
+                            Ok(_) => self.status_error = Some(words(lang,
+                                "Copy an Oort invitation first.", "Copia una invitación de Oort.", "请先复制 Oort 邀请。").into()),
+                            Err(_) => self.status_error = Some(words(lang,
+                                "Clipboard unavailable. Click inside the box and press ⌘V.",
+                                "Haz clic en el campo y pulsa ⌘V.", "请点击输入框并按 ⌘V。").into()),
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
                 ui.add_space(4.0);
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.add_peer_nickname)
@@ -1540,7 +1609,7 @@ impl ChatUi {
                 .corner_radius(egui::CornerRadius::same(8));
                 let ready = self.add_peer_uri.chars().count() <= INVITE_INPUT_LIMIT
                     && !self.add_peer_uri.trim().is_empty();
-                if ui.add_enabled(ready, btn).clicked() {
+                if ui.add_enabled(ready, btn.min_size(egui::vec2(140.0, 36.0))).clicked() {
                     save_clicked = true;
                 }
             });
@@ -1619,13 +1688,13 @@ impl ChatUi {
                     egui::TextEdit::singleline(&mut self.my_destination)
                         .hint_text(lang.text(TextKey::LocalDestinationPlaceholder))
                         .desired_width(f32::INFINITY),
-                ).changed() { self.generated_invite = None; }
+                ).changed() { self.generated_invite = None; self.compact_invite = None; self.copied_notice = None; }
                 ui.add_space(4.0);
                 if ui.add(
                     egui::TextEdit::singleline(&mut self.my_nickname)
                         .hint_text(lang.text(TextKey::NicknamePlaceholder))
                         .desired_width(f32::INFINITY),
-                ).changed() { self.generated_invite = None; }
+                ).changed() { self.generated_invite = None; self.compact_invite = None; self.copied_notice = None; }
                 ui.add_space(6.0);
                 let btn = egui::Button::new(
                     egui::RichText::new(lang.text(TextKey::GenerateInviteButton))
@@ -1640,10 +1709,23 @@ impl ChatUi {
                 }
                 if let Some(uri) = &self.generated_invite {
                     ui.add_space(6.0);
-                    if ui.button(words(lang,"Copy invitation","Copiar enlace","复制邀请")).clicked() {
-                        ui.ctx().copy_text(uri.clone());
+                    let mut short = self.compact_invite.as_deref().unwrap_or(uri);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_sized([150.0, 36.0], egui::Button::new(
+                            words(lang,"Copy invitation","Copiar enlace","复制邀请"))).clicked() {
+                            ui.ctx().copy_text(short.to_owned());
+                            self.copied_notice = Some(Instant::now());
+                        }
+                        if self.compact_invite.is_some() && ui.add_sized([160.0, 36.0],
+                            egui::Button::new(words(lang,"Copy for older Oort","Para Oort anterior","复制旧版链接"))).clicked() {
+                            ui.ctx().copy_text(uri.clone());
+                            self.copied_notice = Some(Instant::now());
+                        }
+                    });
+                    if self.copied_notice.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+                        ui.label(words(lang,"Copied","Copiado","已复制"));
                     }
-                    ui.add(egui::TextEdit::singleline(&mut uri.as_str())
+                    ui.add(egui::TextEdit::singleline(&mut short)
                         .font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                 }
             });
@@ -1661,6 +1743,9 @@ impl ChatUi {
             }) {
                 Ok(VaultResponse::SignedInviteUri(uri)) => {
                     self.status_error = None;
+                    self.compact_invite = FriendInvite::from_uri(&uri)
+                        .and_then(|invite| invite.compact_uri()).ok();
+                    self.copied_notice = None;
                     self.generated_invite = Some(uri);
                 }
                 Ok(VaultResponse::Error(err)) => self.status_error = Some(err),
@@ -1691,21 +1776,36 @@ impl ChatUi {
         };
 
         if self.show_add_peer || self.show_my_invite {
-            egui::Panel::top("peertools")
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(WEATHERED_SANDSTONE)
-                        .inner_margin(egui::Margin::symmetric(18, 10)),
-                )
+            // Give the editor its own surface. Don't leave chat controls competing
+            // for focus or overlapping the buttons on short, scaled windows.
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(OCHRE_STONE).inner_margin(16))
                 .show(ui, |ui| {
-                    if self.show_add_peer {
-                        self.render_add_peer_panel(ui, lang, bridge);
+                    let adding = self.show_add_peer;
+                    if ui.add_sized([120.0, 34.0], egui::Button::new(
+                        words(lang,"Back to chats","Volver al chat","返回聊天"))).clicked()
+                        || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        self.show_add_peer = false;
+                        self.show_my_invite = false;
+                        self.status_error = None;
+                        return;
                     }
-                    if self.show_my_invite {
-                        self.render_my_invite_panel(ui, lang, bridge);
-                    }
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical().id_salt(("invite_tools",adding))
+                        .show(ui, |ui| {
+                            ui.push_id(("invite_form",adding), |ui| {
+                                if adding {
+                                    self.render_add_peer_panel(ui, lang, bridge);
+                                } else {
+                                    self.render_my_invite_panel(ui, lang, bridge);
+                                }
+                                if let Some(err) = &self.status_error {
+                                    ui.colored_label(MUTED_TERRACOTTA, err.as_str());
+                                }
+                            });
+                        });
                 });
+            return;
         }
 
         let Some(selected_idx) = self.selected_peer.filter(|&i| i < self.peers.len()) else {
@@ -1732,7 +1832,7 @@ impl ChatUi {
                             ui.label(lang.text(TextKey::EmptyChatHint));
                             ui.add_space(9.0);
                             if ui.button(lang.text(TextKey::MyInviteButton)).clicked() { self.show_my_invite = true; }
-                            if ui.link(lang.text(TextKey::AddPeerHeading)).clicked() { self.show_add_peer = true; }
+                            if ui.link(lang.text(TextKey::AddPeerHeading)).clicked() { self.show_add_peer = true; self.focus_invite = true; }
                         });
                     }
                 });
@@ -1891,12 +1991,11 @@ impl ChatUi {
                     ui.add_space(4.0);
                 }
                 ui.horizontal(|ui| {
-                    let input_width = (ui.available_width() - 96.0).max(120.0);
+                    let input_width = (ui.available_width() - 96.0 - ui.spacing().item_spacing.x).max(100.0);
                     let peer_id = self.peers[selected_idx].id.clone();
                     let (response, pressed) = self.composer(ui, lang, &peer_id, input_width);
                     should_send = pressed;
-                    ui.add_space(8.0);
-                    let bounce = self.send_spring.position * 4.0;
+
                     let send_fill =
                         living_color(MUTED_CLAY_OCHRE, CLAY_OCHRE_WARM, time_secs, 1.4, intensity);
                     let send_btn = egui::Button::new(
@@ -1907,7 +2006,7 @@ impl ChatUi {
                     )
                     .fill(send_fill)
                     .corner_radius(egui::CornerRadius::same(14))
-                    .min_size(egui::vec2(78.0 + bounce, 34.0));
+                    .min_size(egui::vec2(90.0, 38.0));
 
                     let ready = !self.draft.trim().is_empty() && !self.has_pending_tamper_modal();
                     if ui.add_enabled(ready,send_btn).clicked() {
@@ -2319,6 +2418,40 @@ mod tests {
     }
 
     #[test]
+    fn command_paste_fallback_fires_once_and_respects_native_events() {
+        use egui::{Event, Key, Modifiers};
+        let key = Event::Key { key: Key::V, physical_key: None, pressed: true,
+            repeat: false, modifiers: Modifiers::COMMAND };
+        let mut events = vec![key.clone()];
+        paste_fallback(&mut events, || Some("hello".into()));
+        assert!(matches!(events.as_slice(), [Event::Paste(s)] if s == "hello"));
+        events.push(key);
+        paste_fallback(&mut events, || panic!("duplicate paste"));
+        paste_fallback(&mut Vec::new(), || panic!("background read"));
+    }
+
+    #[test]
+    fn packed_address_and_legacy_links_identify_the_same_friend() {
+        use crate::vault::{test_schnorr_public_key, test_schnorr_sign};
+        use crate::sync::invite_signing_transcript;
+        let seed = [17; 32];
+        let pk = test_schnorr_public_key(&seed);
+        let peer = [18; 32];
+        let dest = format!("{}.b32.i2p", "a".repeat(52));
+        let data = invite_signing_transcript(&dest, &pk, &peer, None, None);
+        let invite = FriendInvite::new_signed(dest, pk, peer, None, None,
+            test_schnorr_sign(&seed, &data)).unwrap();
+        let old = invite.to_uri().unwrap();
+        let short = invite.compact_uri().unwrap();
+        assert_eq!((short.len(), old.len()), (228, 336));
+        assert_eq!(FriendInvite::from_uri(&short).unwrap(), FriendInvite::from_uri(&old).unwrap());
+        assert!(FriendInvite::from_uri(&short[..short.len()-1]).is_err());
+        let mut changed = short.clone();
+        changed.replace_range(32..33, "B");
+        assert!(FriendInvite::from_uri(&changed).is_err());
+    }
+
+    #[test]
     fn invitation_editor_preserves_long_wrapped_signed_links() {
         use crate::vault::{test_schnorr_public_key, test_schnorr_sign};
         use crate::sync::invite_signing_transcript;
@@ -2353,6 +2486,9 @@ mod tests {
         let normalized = join_invite_lines(&paste(&wrapped));
         assert_eq!(normalized, link);
         assert_eq!(FriendInvite::from_uri(&normalized).unwrap(), invite);
+        let short = invite.compact_uri().unwrap();
+        assert!(short.len() < link.len());
+        assert_eq!(FriendInvite::from_uri(&paste(&short)).unwrap(), invite);
         let long = "a".repeat(INVITE_INPUT_LIMIT);
         assert_eq!(paste(&long), long);
         assert!(paste(&"x".repeat(INVITE_INPUT_LIMIT + 50)).len() > INVITE_INPUT_LIMIT);
