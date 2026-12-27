@@ -631,7 +631,8 @@ impl I2pSamDriver {
     }
 
     /// Formats `SESSION CREATE` using Bus 1's dedicated SAM destination key material
-    /// (`SIGNATURE_TYPE=7`) and split inbound/outbound unidirectional tunnel lengths.
+    /// (adding `SIGNATURE_TYPE=7` only for `TRANSIENT` sessions, as required by SAMv3)
+    /// and split inbound/outbound unidirectional tunnel lengths.
     fn build_session_create_bytes(
         &self,
         material: &mut SamSessionMaterial,
@@ -643,7 +644,10 @@ impl I2pSamDriver {
         cmd.extend_from_slice(self.session_id.as_bytes());
         cmd.extend_from_slice(b" DESTINATION=");
         cmd.extend_from_slice(dest_key.as_bytes());
-        cmd.extend_from_slice(b" SIGNATURE_TYPE=7 inbound.length=");
+        if dest_key.eq_ignore_ascii_case("TRANSIENT") {
+            cmd.extend_from_slice(b" SIGNATURE_TYPE=7");
+        }
+        cmd.extend_from_slice(b" inbound.length=");
         cmd.extend_from_slice(hops.to_string().as_bytes());
         cmd.extend_from_slice(b" outbound.length=");
         cmd.extend_from_slice(hops.to_string().as_bytes());
@@ -864,6 +868,9 @@ impl I2pSamDriver {
     }
 
     /// Opens an outbound SAMv3 `STREAM CONNECT` on `stream`.
+    /// Resolves `.b32.i2p` / `.i2p` names via `NAMING LOOKUP` first (as required by SAMv3),
+    /// checks that the returned Base64 destination hashes back to any `.b32.i2p` address,
+    /// and then passes the full Base64 destination to `STREAM CONNECT`.
     pub async fn sam_stream_connect<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         stream: &mut BufReader<S>,
@@ -871,11 +878,33 @@ impl I2pSamDriver {
     ) -> Result<(), TransportError> {
         let _ = resolve_route(destination, Some("i2p"), self.fail_closed)?;
         let (host, _) = split_host_port(sanitize_destination(destination)?)?;
+        let host_lower = host.to_ascii_lowercase();
         Self::sam_hello_with_timeout(stream, self.io_timeout).await?;
+
+        let lookup_cmd = format!("NAMING LOOKUP NAME={host}\n");
+        let naming_reply = tokio::time::timeout(self.stream_connect_timeout, async {
+            stream.get_mut().write_all(lookup_cmd.as_bytes()).await?;
+            stream.get_mut().flush().await?;
+            read_sam_line(stream).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SAMv3 NAMING LOOKUP"))??;
+        ensure_sam_reply(&naming_reply, "NAMING REPLY")?;
+        let resolved_dest = extract_sam_kv(&naming_reply, "VALUE")
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                TransportError::SamProtocolError("NAMING REPLY missing VALUE".to_owned())
+            })?;
+        if host_lower.ends_with(".b32.i2p") && i2p_destination_to_b32(&resolved_dest)? != host_lower
+        {
+            return Err(TransportError::SamProtocolError(
+                "NAMING REPLY destination does not match .b32.i2p address".to_owned(),
+            ));
+        }
 
         let cmd = format!(
             "STREAM CONNECT ID={} DESTINATION={} SILENT=false\n",
-            self.session_id, host
+            self.session_id, resolved_dest
         );
         // SAMv3 specifies that routers may take ~1 minute for LeaseSet lookup and tunnel setup.
         let reply = tokio::time::timeout(self.stream_connect_timeout, async {
@@ -1287,6 +1316,15 @@ impl TransportDispatchHandle {
         )?;
 
         if matches!(route, RouteKind::I2pSam) && !self.has_session.load(Ordering::SeqCst) {
+            let _ = emit_bus4(
+                &self.bus4_tx,
+                TransportEvent::DeliveryDeferred {
+                    msg_id: packet.msg_id,
+                    destination: packet.destination.clone(),
+                    reason: TransportError::SessionNotActive.to_string(),
+                },
+            )
+            .await;
             return Err(TransportError::SessionNotActive);
         }
 
@@ -2172,10 +2210,18 @@ mod tests {
             .expect("build session create");
         let cmd_str = std::str::from_utf8(&cmd).expect("utf8");
         assert!(cmd_str.contains("DESTINATION=DedicatedSamDestKeyBase64~-=="));
-        assert!(cmd_str.contains("SIGNATURE_TYPE=7"));
+        assert!(!cmd_str.contains("SIGNATURE_TYPE=7"));
         assert!(cmd_str.contains("inbound.length=2"));
         assert!(cmd_str.contains("outbound.length=2"));
         assert!(mat.bytes.is_empty());
+
+        let mut transient = SamSessionMaterial::from_sam_base64("TRANSIENT").expect("transient");
+        let t_cmd = driver
+            .build_session_create_bytes(&mut transient)
+            .expect("build transient session create");
+        let t_str = std::str::from_utf8(&t_cmd).expect("utf8");
+        assert!(t_str.contains("DESTINATION=TRANSIENT"));
+        assert!(t_str.contains("SIGNATURE_TYPE=7"));
     }
 
     #[tokio::test]
@@ -2186,6 +2232,10 @@ mod tests {
         let addr = listener.local_addr().expect("local addr");
         let expected_id = [0x5Au8; 32];
         let local_b64 = encode_test_i2p_base64(&test_local_dest_bytes());
+        let peer_b64 = encode_test_i2p_base64(&[0x42u8; 391]);
+        let peer_b32 = i2p_destination_to_b32(&peer_b64).expect("peer b32");
+        let peer_b32_srv = peer_b32.clone();
+        let peer_b64_srv = peer_b64.clone();
 
         let server = tokio::spawn(async move {
             // 1. Control socket: HELLO + SESSION CREATE + NAMING LOOKUP NAME=ME
@@ -2226,7 +2276,7 @@ mod tests {
                 .await
                 .expect("naming ok");
 
-            // 2. Outbound STREAM CONNECT socket + explicit WireFrame::Ack
+            // 2. Outbound NAMING LOOKUP + STREAM CONNECT socket + explicit WireFrame::Ack
             let (mut out_sock, _) = listener.accept().await.expect("accept outbound");
             let mut out_reader = BufReader::new(&mut out_sock);
             line.clear();
@@ -2238,8 +2288,24 @@ mod tests {
                 .expect("out hello ok");
 
             line.clear();
+            out_reader
+                .read_line(&mut line)
+                .await
+                .expect("out naming lookup");
+            assert_eq!(line, format!("NAMING LOOKUP NAME={peer_b32_srv}\n"));
+            let peer_naming_reply =
+                format!("NAMING REPLY RESULT=OK NAME={peer_b32_srv} VALUE={peer_b64_srv}\n");
+            out_reader
+                .get_mut()
+                .write_all(peer_naming_reply.as_bytes())
+                .await
+                .expect("peer naming ok");
+
+            line.clear();
             out_reader.read_line(&mut line).await.expect("out connect");
-            assert!(line.starts_with("STREAM CONNECT ID=oorttest DESTINATION=ada.b32.i2p"));
+            assert!(line.starts_with(&format!(
+                "STREAM CONNECT ID=oorttest DESTINATION={peer_b64_srv} "
+            )));
             out_reader
                 .get_mut()
                 .write_all(b"STREAM STATUS RESULT=OK\n")
@@ -2280,7 +2346,7 @@ mod tests {
 
         let packet = OpaquePacket {
             msg_id: expected_id,
-            destination: "ada.b32.i2p".to_owned(),
+            destination: peer_b32.clone(),
             route_override: None,
             ciphertext_frame: vec![0xDE, 0xAD, 0xBE, 0xEF],
         };
@@ -2309,14 +2375,14 @@ mod tests {
             bus4_rx.try_recv().ok(),
             Some(Bus4Message::Transport(TransportEvent::OutboundWaiting {
                 msg_id: expected_id,
-                destination: "ada.b32.i2p".to_owned(),
+                destination: peer_b32.clone(),
             }))
         );
         assert_eq!(
             bus4_rx.try_recv().ok(),
             Some(Bus4Message::Transport(TransportEvent::PeerAcked {
                 msg_id: expected_id,
-                destination: "ada.b32.i2p".to_owned(),
+                destination: peer_b32,
             }))
         );
 
@@ -2752,6 +2818,14 @@ mod tests {
             router.dispatch_packet(&packet).await,
             Err(TransportError::SessionNotActive)
         );
+        assert!(matches!(
+            bus4_rx.try_recv(),
+            Ok(Bus4Message::Transport(TransportEvent::DeliveryDeferred {
+                msg_id,
+                destination,
+                ..
+            })) if msg_id == [0x12u8; 32] && destination == "friend.b32.i2p"
+        ));
         assert!(bus4_rx.try_recv().is_err());
     }
 
