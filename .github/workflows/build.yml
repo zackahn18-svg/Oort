@@ -23,6 +23,9 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - name: Test desktop flows and message delivery
+        run: cargo test --release --bin oort
+
       - name: Build release binary
         run: cargo build --release
 
