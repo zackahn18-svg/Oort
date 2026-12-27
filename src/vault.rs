@@ -57,6 +57,13 @@ pub const MAX_RATCHET_SKIPPED_KEYS: usize = 64;
 const MAX_LOCAL_DH_HISTORY: usize = 4;
 const MAX_CONSUMED_RATCHET_KEYS: usize = 256;
 
+const RATCHET_STATE_AAD_CONTEXT: &[u8] = b"oort.vault.ratchetstate.v1";
+const STORED_MSG_AAD_CONTEXT: &[u8] = b"oort.vault.storedmsg.v1";
+const OUTBOX_TAG_CONTEXT: &[u8] = b"oort.vault.outboxtag.v1";
+const OUTBOX_DEST_AAD_CONTEXT: &[u8] = b"oort.vault.outboxdest.v1";
+const RATCHET_STATE_MAGIC: [u8; 4] = *b"ORST";
+const RATCHET_STATE_VERSION: u8 = 1;
+
 /// Progressive Argon2id memory-hardening tarpit policy.
 /// Base cost stays lightweight for 8 GB laptops and scales on consecutive failures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1362,6 +1369,110 @@ impl VaultEnclave {
         *blake3::hash(public_key).as_bytes()
     }
 
+    /// Serializes and AEAD-seals a peer's Double Ratchet state under `storage_key`
+    /// so locking or restarting Oort never resets chains or reuses message keys.
+    pub fn export_peer_ratchet(&self, peer_id: &str) -> Result<SealedBox, VaultError> {
+        let state = self
+            .peer_ratchets
+            .get(peer_id)
+            .ok_or(VaultError::RatchetNotInitialized)?;
+        let mut plain = encode_peer_ratchet_state(state)?;
+        let aad = ratchet_state_aad(peer_id);
+        let sealed = self.encrypt_local(&plain, &aad);
+        securezero(&mut plain);
+        sealed
+    }
+
+    /// Decrypts and restores a persisted Double Ratchet state for `peer_id`.
+    pub fn import_peer_ratchet(
+        &mut self,
+        peer_id: &str,
+        sealed: &SealedBox,
+    ) -> Result<(), VaultError> {
+        let aad = ratchet_state_aad(peer_id);
+        let mut plain = self.decrypt_local(sealed, &aad)?;
+        let parsed = decode_peer_ratchet_state(&plain);
+        securezero(&mut plain);
+        let state = parsed?;
+        if let Some(mut old) = self.peer_ratchets.insert(peer_id.to_owned(), state) {
+            old.zeroize_all();
+        }
+        Ok(())
+    }
+
+    /// Encrypts a message plaintext (with sender direction flag) under `storage_key`
+    /// so local 1:1 history stays readable forever after wire ratchet keys are wiped.
+    pub fn encrypt_stored_message(
+        &self,
+        msg_id: &[u8; 32],
+        conversation_id: &str,
+        timestamp: i64,
+        outgoing: bool,
+        plaintext: &[u8],
+    ) -> Result<SealedBox, VaultError> {
+        let mut plain = Vec::with_capacity(1 + plaintext.len());
+        plain.push(u8::from(outgoing));
+        plain.extend_from_slice(plaintext);
+        let aad = stored_msg_aad(msg_id, conversation_id, timestamp);
+        let sealed = self.encrypt_local(&plain, &aad);
+        securezero(&mut plain);
+        sealed
+    }
+
+    /// Decrypts a locally stored history message and returns `(outgoing, plaintext)`.
+    pub fn decrypt_stored_message(
+        &self,
+        msg_id: &[u8; 32],
+        conversation_id: &str,
+        timestamp: i64,
+        sealed: &SealedBox,
+    ) -> Result<(bool, Vec<u8>), VaultError> {
+        let aad = stored_msg_aad(msg_id, conversation_id, timestamp);
+        let mut plain = self.decrypt_local(sealed, &aad)?;
+        if plain.is_empty() || plain[0] > 1 {
+            securezero(&mut plain);
+            return Err(VaultError::CorruptEnvelope);
+        }
+        let outgoing = plain[0] == 1;
+        let body = plain[1..].to_vec();
+        securezero(&mut plain);
+        Ok((outgoing, body))
+    }
+
+    /// Computes a keyed BLAKE3 lookup tag for an outbox destination so peer addresses
+    /// are never stored readable or correlatable without the vault's `storage_key`.
+    pub fn outbox_destination_tag(&self, destination: &str) -> Result<[u8; 32], VaultError> {
+        let keys = self.keys.as_ref().ok_or(VaultError::Locked)?;
+        let mut hasher = blake3::Hasher::new_keyed(keys.storage_key.as_array());
+        hasher.update(OUTBOX_TAG_CONTEXT);
+        hasher.update(destination.trim().as_bytes());
+        Ok(*hasher.finalize().as_bytes())
+    }
+
+    /// Encrypts an encoded `OutboxDestinationPayload` under `storage_key`.
+    pub fn encrypt_outbox_destination(
+        &self,
+        msg_id: &[u8; 32],
+        conversation_id: &str,
+        destination_tag: &[u8; 32],
+        payload: &[u8],
+    ) -> Result<SealedBox, VaultError> {
+        let aad = outbox_dest_aad(msg_id, conversation_id, destination_tag);
+        self.encrypt_local(payload, &aad)
+    }
+
+    /// Decrypts an encoded `OutboxDestinationPayload` sealed under `storage_key`.
+    pub fn decrypt_outbox_destination(
+        &self,
+        msg_id: &[u8; 32],
+        conversation_id: &str,
+        destination_tag: &[u8; 32],
+        sealed: &SealedBox,
+    ) -> Result<Vec<u8>, VaultError> {
+        let aad = outbox_dest_aad(msg_id, conversation_id, destination_tag);
+        self.decrypt_local(sealed, &aad)
+    }
+
     fn run_tarpit_pass(&self, salt: &[u8; 32]) -> Result<(), VaultError> {
         let (mem_kib, iters, lanes) = self.tarpit.params_for_failures(self.failed_attempts);
         let params =
@@ -1449,6 +1560,220 @@ fn contact_aad(contact_id: &str, verified: bool, created_at: i64) -> Vec<u8> {
     aad.push(u8::from(verified));
     aad.extend_from_slice(&created_at.to_be_bytes());
     aad
+}
+
+fn ratchet_state_aad(peer_id: &str) -> Vec<u8> {
+    let id_bytes = peer_id.as_bytes();
+    let mut aad = Vec::with_capacity(RATCHET_STATE_AAD_CONTEXT.len() + 4 + id_bytes.len());
+    aad.extend_from_slice(RATCHET_STATE_AAD_CONTEXT);
+    aad.extend_from_slice(&(id_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(id_bytes);
+    aad
+}
+
+fn stored_msg_aad(msg_id: &[u8; 32], conversation_id: &str, timestamp: i64) -> Vec<u8> {
+    let conv_bytes = conversation_id.as_bytes();
+    let mut aad = Vec::with_capacity(STORED_MSG_AAD_CONTEXT.len() + 32 + 4 + conv_bytes.len() + 8);
+    aad.extend_from_slice(STORED_MSG_AAD_CONTEXT);
+    aad.extend_from_slice(msg_id);
+    aad.extend_from_slice(&(conv_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(conv_bytes);
+    aad.extend_from_slice(&timestamp.to_be_bytes());
+    aad
+}
+
+fn outbox_dest_aad(
+    msg_id: &[u8; 32],
+    conversation_id: &str,
+    destination_tag: &[u8; 32],
+) -> Vec<u8> {
+    let conv_bytes = conversation_id.as_bytes();
+    let mut aad =
+        Vec::with_capacity(OUTBOX_DEST_AAD_CONTEXT.len() + 32 + 4 + conv_bytes.len() + 32);
+    aad.extend_from_slice(OUTBOX_DEST_AAD_CONTEXT);
+    aad.extend_from_slice(msg_id);
+    aad.extend_from_slice(&(conv_bytes.len() as u32).to_be_bytes());
+    aad.extend_from_slice(conv_bytes);
+    aad.extend_from_slice(destination_tag);
+    aad
+}
+
+fn encode_peer_ratchet_state(state: &PeerRatchetState) -> Result<Vec<u8>, VaultError> {
+    if state.local_dh_keys.len() > MAX_LOCAL_DH_HISTORY
+        || state.skipped_keys.len() > MAX_RATCHET_SKIPPED_KEYS
+        || state.consumed_keys.len() > MAX_CONSUMED_RATCHET_KEYS
+    {
+        return Err(VaultError::CorruptEnvelope);
+    }
+
+    let mut out =
+        Vec::with_capacity(256 + state.skipped_keys.len() * 52 + state.consumed_keys.len() * 8);
+    out.extend_from_slice(&RATCHET_STATE_MAGIC);
+    out.push(RATCHET_STATE_VERSION);
+    out.extend_from_slice(&state.peer_signing_public);
+    out.extend_from_slice(&state.peer_x25519_public);
+    out.extend_from_slice(state.send_chain.as_slice());
+    out.extend_from_slice(state.recv_chain.as_slice());
+    out.extend_from_slice(&state.send_epoch.to_be_bytes());
+    out.extend_from_slice(&state.recv_epoch.to_be_bytes());
+    out.extend_from_slice(&state.send_n.to_be_bytes());
+    out.extend_from_slice(&state.recv_n.to_be_bytes());
+    out.extend_from_slice(&state.prev_send_n.to_be_bytes());
+
+    out.extend_from_slice(&(state.local_dh_keys.len() as u32).to_be_bytes());
+    for (pk, sk) in &state.local_dh_keys {
+        out.extend_from_slice(pk);
+        out.extend_from_slice(sk.as_slice());
+    }
+
+    match state.peer_dh_pk {
+        Some(pk) => {
+            out.push(1);
+            out.extend_from_slice(&pk);
+        }
+        None => out.push(0),
+    }
+    out.push(u8::from(state.peer_dh_dirty));
+    out.extend_from_slice(&state.last_target_dh_pk);
+
+    out.extend_from_slice(&(state.skipped_keys.len() as u32).to_be_bytes());
+    for ((epoch, msg_num), (key, nonce)) in &state.skipped_keys {
+        out.extend_from_slice(&epoch.to_be_bytes());
+        out.extend_from_slice(&msg_num.to_be_bytes());
+        out.extend_from_slice(key.as_slice());
+        out.extend_from_slice(nonce);
+    }
+
+    out.extend_from_slice(&(state.consumed_keys.len() as u32).to_be_bytes());
+    for (epoch, msg_num) in &state.consumed_keys {
+        out.extend_from_slice(&epoch.to_be_bytes());
+        out.extend_from_slice(&msg_num.to_be_bytes());
+    }
+
+    Ok(out)
+}
+
+fn decode_peer_ratchet_state(bytes: &[u8]) -> Result<PeerRatchetState, VaultError> {
+    let mut pos = 0usize;
+    let take = |buf: &[u8], cur: &mut usize, n: usize| -> Result<&[u8], VaultError> {
+        let end = cur.checked_add(n).ok_or(VaultError::CorruptEnvelope)?;
+        if end > buf.len() {
+            return Err(VaultError::CorruptEnvelope);
+        }
+        let s = &buf[*cur..end];
+        *cur = end;
+        Ok(s)
+    };
+    let read_u32 = |buf: &[u8], cur: &mut usize| -> Result<u32, VaultError> {
+        let b = take(buf, cur, 4)?;
+        Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let read_arr32 = |buf: &[u8], cur: &mut usize| -> Result<[u8; 32], VaultError> {
+        take(buf, cur, 32)?
+            .try_into()
+            .map_err(|_| VaultError::CorruptEnvelope)
+    };
+    let read_arr12 = |buf: &[u8], cur: &mut usize| -> Result<[u8; 12], VaultError> {
+        take(buf, cur, 12)?
+            .try_into()
+            .map_err(|_| VaultError::CorruptEnvelope)
+    };
+
+    if take(bytes, &mut pos, 4)? != RATCHET_STATE_MAGIC {
+        return Err(VaultError::CorruptEnvelope);
+    }
+    if take(bytes, &mut pos, 1)?[0] != RATCHET_STATE_VERSION {
+        return Err(VaultError::UnsupportedVersion);
+    }
+
+    let peer_signing_public = read_arr32(bytes, &mut pos)?;
+    let peer_x25519_public = read_arr32(bytes, &mut pos)?;
+    let mut send_raw = read_arr32(bytes, &mut pos)?;
+    let mut recv_raw = read_arr32(bytes, &mut pos)?;
+    let send_chain = SecretBytes::new(send_raw);
+    let recv_chain = SecretBytes::new(recv_raw);
+    securezero(&mut send_raw);
+    securezero(&mut recv_raw);
+
+    let send_epoch = read_u32(bytes, &mut pos)?;
+    let recv_epoch = read_u32(bytes, &mut pos)?;
+    let send_n = read_u32(bytes, &mut pos)?;
+    let recv_n = read_u32(bytes, &mut pos)?;
+    let prev_send_n = read_u32(bytes, &mut pos)?;
+
+    let local_dh_count = read_u32(bytes, &mut pos)? as usize;
+    if local_dh_count > MAX_LOCAL_DH_HISTORY {
+        return Err(VaultError::CorruptEnvelope);
+    }
+    let mut local_dh_keys = Vec::with_capacity(local_dh_count);
+    for _ in 0..local_dh_count {
+        let pk = read_arr32(bytes, &mut pos)?;
+        let mut sk_raw = read_arr32(bytes, &mut pos)?;
+        let sk = SecretBytes::new(sk_raw);
+        securezero(&mut sk_raw);
+        local_dh_keys.push((pk, sk));
+    }
+
+    let has_peer_dh = take(bytes, &mut pos, 1)?[0];
+    let peer_dh_pk = match has_peer_dh {
+        0 => None,
+        1 => Some(read_arr32(bytes, &mut pos)?),
+        _ => return Err(VaultError::CorruptEnvelope),
+    };
+    let dirty_byte = take(bytes, &mut pos, 1)?[0];
+    if dirty_byte > 1 {
+        return Err(VaultError::CorruptEnvelope);
+    }
+    let peer_dh_dirty = dirty_byte == 1;
+    let last_target_dh_pk = read_arr32(bytes, &mut pos)?;
+
+    let skipped_count = read_u32(bytes, &mut pos)? as usize;
+    if skipped_count > MAX_RATCHET_SKIPPED_KEYS {
+        return Err(VaultError::CorruptEnvelope);
+    }
+    let mut skipped_keys = HashMap::with_capacity(skipped_count);
+    for _ in 0..skipped_count {
+        let epoch = read_u32(bytes, &mut pos)?;
+        let msg_num = read_u32(bytes, &mut pos)?;
+        let mut key_raw = read_arr32(bytes, &mut pos)?;
+        let key = SecretBytes::new(key_raw);
+        securezero(&mut key_raw);
+        let nonce = read_arr12(bytes, &mut pos)?;
+        skipped_keys.insert((epoch, msg_num), (key, nonce));
+    }
+
+    let consumed_count = read_u32(bytes, &mut pos)? as usize;
+    if consumed_count > MAX_CONSUMED_RATCHET_KEYS {
+        return Err(VaultError::CorruptEnvelope);
+    }
+    let mut consumed_keys = HashSet::with_capacity(consumed_count);
+    for _ in 0..consumed_count {
+        let epoch = read_u32(bytes, &mut pos)?;
+        let msg_num = read_u32(bytes, &mut pos)?;
+        consumed_keys.insert((epoch, msg_num));
+    }
+
+    if pos != bytes.len() {
+        return Err(VaultError::CorruptEnvelope);
+    }
+
+    Ok(PeerRatchetState {
+        peer_signing_public,
+        peer_x25519_public,
+        send_chain,
+        recv_chain,
+        send_epoch,
+        recv_epoch,
+        send_n,
+        recv_n,
+        prev_send_n,
+        local_dh_keys,
+        peer_dh_pk,
+        peer_dh_dirty,
+        last_target_dh_pk,
+        skipped_keys,
+        consumed_keys,
+    })
 }
 
 fn derive_peer_wrap_key_and_nonce(
@@ -2337,6 +2662,100 @@ mod tests {
         assert_eq!(
             alice.ratchet_encrypt("bob", &bob_id, "dm-ab", 1_700_000_401, b"after lock"),
             Err(VaultError::Locked)
+        );
+    }
+
+    #[test]
+    fn ratchet_state_persists_across_lock_and_unlock_without_key_reuse() {
+        let policy = TarpitPolicy::for_testing();
+        let mut alice = VaultEnclave::new(policy);
+        let (alice_header, _) = alice
+            .create(b"alice-pw", None, false)
+            .expect("alice create");
+        let alice_id = PeerIdentity {
+            signing_public: alice.signing_public_key().expect("alice sig"),
+            x25519_public: alice.x25519_public_key().expect("alice x"),
+        };
+
+        let mut bob = VaultEnclave::new(policy);
+        let _ = bob.create(b"bob-pw", None, false).expect("bob create");
+        let bob_id = PeerIdentity {
+            signing_public: bob.signing_public_key().expect("bob sig"),
+            x25519_public: bob.x25519_public_key().expect("bob x"),
+        };
+
+        let m0 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", 1_700_000_500, b"first-msg")
+            .expect("m0");
+        let exported = alice.export_peer_ratchet("bob").expect("export ratchet");
+
+        // Lock and unlock Alice, then restore the encrypted ratchet state.
+        alice.lock();
+        assert!(alice.peer_ratchets.is_empty());
+        alice
+            .unlock(&alice_header, b"alice-pw", None, None, 1_700_000_501)
+            .expect("alice unlock");
+        alice
+            .import_peer_ratchet("bob", &exported)
+            .expect("import ratchet");
+
+        let m1 = alice
+            .ratchet_encrypt("bob", &bob_id, "dm-ab", 1_700_000_502, b"second-msg")
+            .expect("m1");
+        assert_ne!(m0.nonce, m1.nonce);
+        assert_ne!(m0.ciphertext, m1.ciphertext);
+
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", 1_700_000_500, &m0)
+                .expect("bob m0"),
+            b"first-msg"
+        );
+        assert_eq!(
+            bob.ratchet_decrypt("alice", &alice_id, "dm-ab", 1_700_000_502, &m1)
+                .expect("bob m1"),
+            b"second-msg"
+        );
+    }
+
+    #[test]
+    fn stored_message_and_outbox_destination_round_trip() {
+        let policy = TarpitPolicy::for_testing();
+        let mut vault = VaultEnclave::new(policy);
+        let _ = vault.create(b"pw", None, false).expect("create");
+
+        let msg_id = [0x5Au8; 32];
+        let sealed_msg = vault
+            .encrypt_stored_message(&msg_id, "dm-1", 1_700_000_600, true, b"kept history")
+            .expect("seal stored");
+        let (outgoing, plain) = vault
+            .decrypt_stored_message(&msg_id, "dm-1", 1_700_000_600, &sealed_msg)
+            .expect("open stored");
+        assert!(outgoing);
+        assert_eq!(plain, b"kept history");
+        assert!(
+            vault
+                .decrypt_stored_message(&msg_id, "dm-2", 1_700_000_600, &sealed_msg)
+                .is_err()
+        );
+
+        let tag = vault
+            .outbox_destination_tag("peer.b32.i2p")
+            .expect("dest tag");
+        let tag_same = vault
+            .outbox_destination_tag(" peer.b32.i2p ")
+            .expect("trimmed tag");
+        assert_eq!(tag, tag_same);
+        let sealed_dest = vault
+            .encrypt_outbox_destination(&msg_id, "dm-1", &tag, b"peer.b32.i2p")
+            .expect("seal dest");
+        let opened_dest = vault
+            .decrypt_outbox_destination(&msg_id, "dm-1", &tag, &sealed_dest)
+            .expect("open dest");
+        assert_eq!(opened_dest, b"peer.b32.i2p");
+        assert!(
+            vault
+                .decrypt_outbox_destination(&msg_id, "dm-other", &tag, &sealed_dest)
+                .is_err()
         );
     }
 }

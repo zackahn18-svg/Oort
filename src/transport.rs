@@ -10,7 +10,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{
@@ -1182,172 +1182,25 @@ async fn emit_bus4(
         .map_err(|_| TransportError::Bus4Disconnected)
 }
 
-/// Bus 3 — Isolated Transport & Routing coordinator.
-/// Never communicates directly with Bus 2 (`db.rs`) or Bus 1 (`vault.rs`);
-/// all delivery state transitions and inbound opaque frames flow through Bus 4 (`sync.rs`).
-pub struct TransportRouter {
+const MAX_CONCURRENT_OUTBOUND: usize = 32;
+
+#[derive(Clone)]
+struct TransportDispatchHandle {
     config: TransportConfig,
     session_id: String,
-    control_session: Option<SamControlSession<TcpStream>>,
     bus4_tx: mpsc::Sender<Bus4Message>,
-    frozen: bool,
-    shutdown: bool,
+    frozen: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    has_session: Arc<AtomicBool>,
     ack_timeout: Duration,
-    header_timeout: Duration,
     io_timeout: Duration,
     stream_connect_timeout: Duration,
-    tarpit: DripTarpit,
-    limiter: InboundRateLimiter,
-    ack_registry: InboundAckRegistry,
+    outbound_slots: Arc<Semaphore>,
 }
 
-impl TransportRouter {
-    pub fn new(
-        config: TransportConfig,
-        session_id: impl Into<String>,
-        bus4_tx: mpsc::Sender<Bus4Message>,
-    ) -> Result<Self, TransportError> {
-        let _ = parse_loopback_bridge(&config.sam_address, config.fail_closed)?;
-        Ok(Self {
-            config,
-            session_id: sanitize_token(&session_id.into()),
-            control_session: None,
-            bus4_tx,
-            frozen: false,
-            shutdown: false,
-            ack_timeout: Duration::from_secs(ACK_TIMEOUT_SECS),
-            header_timeout: Duration::from_secs(HEADER_READ_TIMEOUT_SECS),
-            io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
-            stream_connect_timeout: Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS),
-            tarpit: DripTarpit::default(),
-            limiter: InboundRateLimiter::default(),
-            ack_registry: InboundAckRegistry::new(),
-        })
-    }
-
-    pub fn is_frozen(&self) -> bool {
-        self.frozen
-    }
-
-    pub fn is_shutdown(&self) -> bool {
-        self.shutdown
-    }
-
-    pub fn has_active_session(&self) -> bool {
-        self.control_session.is_some()
-    }
-
-    /// Probes the persistent SAMv3 control socket without blocking.
-    /// Drops `control_session` and returns `false` if the bridge closed or errored.
-    pub fn check_control_session_alive(&mut self) -> bool {
-        let Some(ref session) = self.control_session else {
-            return false;
-        };
-        let mut probe = [0u8; 1];
-        match session.control_stream.get_ref().try_read(&mut probe) {
-            Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
-            Ok(0) | Err(_) => {
-                self.control_session = None;
-                false
-            }
-            Ok(_) => true,
-        }
-    }
-
-    pub fn tarpit(&self) -> &DripTarpit {
-        &self.tarpit
-    }
-
-    pub fn set_tarpit(&mut self, tarpit: DripTarpit) {
-        self.tarpit = tarpit;
-    }
-
-    pub fn set_rate_limiter(&mut self, limiter: InboundRateLimiter) {
-        self.limiter = limiter;
-    }
-
-    pub fn set_ack_timeout(&mut self, timeout: Duration) {
-        self.ack_timeout = timeout;
-    }
-
-    pub fn set_io_timeout(&mut self, timeout: Duration) {
-        self.io_timeout = timeout;
-    }
-
-    pub fn set_stream_connect_timeout(&mut self, timeout: Duration) {
-        self.stream_connect_timeout = timeout;
-    }
-
-    pub fn ack_registry(&self) -> &InboundAckRegistry {
-        &self.ack_registry
-    }
-
-    /// Freezes all network egress/ingress immediately, rejects pending inbound ACKs,
-    /// and drops any live SAMv3 session.
-    pub fn freeze(&mut self) {
-        self.frozen = true;
-        self.control_session = None;
-        self.ack_registry.reject_all();
-    }
-
-    /// Starts the persistent SAMv3 control session using Bus 1's dedicated transport
-    /// destination material, zeroizes the material, and notifies Bus 4 of our public destination.
-    pub async fn start_sam_session(
-        &mut self,
-        material: SamSessionMaterial,
-    ) -> Result<String, TransportError> {
-        if self.frozen || self.shutdown {
-            return Err(TransportError::Frozen);
-        }
-        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
-            .with_io_timeout(self.io_timeout);
-        let session = driver.open_control_session(material).await?;
-        let local_dest = session.local_destination().to_owned();
-        self.control_session = Some(session);
-
-        emit_bus4(
-            &self.bus4_tx,
-            TransportEvent::SessionReady {
-                local_destination: local_dest.clone(),
-            },
-        )
-        .await?;
-        Ok(local_dest)
-    }
-
-    /// Accepts and handles one inbound `STREAM ACCEPT` peer connection over `127.0.0.1:7656`
-    /// (opening zero local listening ports).
-    pub async fn accept_one_sam_inbound(&mut self) -> Result<InboundOutcome, TransportError> {
-        if self.frozen || self.shutdown {
-            return Err(TransportError::Frozen);
-        }
-        if self.control_session.is_none() {
-            return Err(TransportError::SessionNotActive);
-        }
-
-        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
-            .with_io_timeout(self.io_timeout);
-        let (peer_dest, mut stream) = driver.accept_inbound_stream().await?;
-        let allowed = self.limiter.allow(Some(&peer_dest), Instant::now());
-
-        process_inbound_peer_stream(
-            &mut stream,
-            Some(peer_dest),
-            allowed,
-            &self.tarpit,
-            self.header_timeout,
-            self.ack_timeout,
-            &self.ack_registry,
-            &self.bus4_tx,
-        )
-        .await
-    }
-
-    /// Dispatches an opaque packet over its resolved overlay driver, reporting
-    /// `OutboundWaiting` before transit and `PeerAcked` only after an explicit
-    /// application-level ACK frame matching `packet.msg_id` is received.
-    pub async fn dispatch_packet(&self, packet: &OpaquePacket) -> Result<(), TransportError> {
-        if self.frozen || self.shutdown {
+impl TransportDispatchHandle {
+    async fn dispatch_packet(&self, packet: &OpaquePacket) -> Result<(), TransportError> {
+        if self.frozen.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
             return Err(TransportError::Frozen);
         }
 
@@ -1357,7 +1210,7 @@ impl TransportRouter {
             self.config.fail_closed,
         )?;
 
-        if matches!(route, RouteKind::I2pSam) && self.control_session.is_none() {
+        if matches!(route, RouteKind::I2pSam) && !self.has_session.load(Ordering::SeqCst) {
             return Err(TransportError::SessionNotActive);
         }
 
@@ -1436,6 +1289,257 @@ impl TransportRouter {
             }
         }
     }
+}
+
+/// Bus 3 — Isolated Transport & Routing coordinator.
+/// Never communicates directly with Bus 2 (`db.rs`) or Bus 1 (`vault.rs`);
+/// all delivery state transitions and inbound opaque frames flow through Bus 4 (`sync.rs`).
+pub struct TransportRouter {
+    config: TransportConfig,
+    session_id: String,
+    control_session: Option<SamControlSession<TcpStream>>,
+    bus4_tx: mpsc::Sender<Bus4Message>,
+    frozen: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    has_session: Arc<AtomicBool>,
+    ack_timeout: Duration,
+    header_timeout: Duration,
+    io_timeout: Duration,
+    stream_connect_timeout: Duration,
+    tarpit: DripTarpit,
+    limiter: Arc<Mutex<InboundRateLimiter>>,
+    ack_registry: InboundAckRegistry,
+    outbound_slots: Arc<Semaphore>,
+}
+
+impl TransportRouter {
+    pub fn new(
+        config: TransportConfig,
+        session_id: impl Into<String>,
+        bus4_tx: mpsc::Sender<Bus4Message>,
+    ) -> Result<Self, TransportError> {
+        let _ = parse_loopback_bridge(&config.sam_address, config.fail_closed)?;
+        Ok(Self {
+            config,
+            session_id: sanitize_token(&session_id.into()),
+            control_session: None,
+            bus4_tx,
+            frozen: Arc::new(AtomicBool::new(false)),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            has_session: Arc::new(AtomicBool::new(false)),
+            ack_timeout: Duration::from_secs(ACK_TIMEOUT_SECS),
+            header_timeout: Duration::from_secs(HEADER_READ_TIMEOUT_SECS),
+            io_timeout: Duration::from_secs(HANDSHAKE_TIMEOUT_SECS),
+            stream_connect_timeout: Duration::from_secs(STREAM_CONNECT_TIMEOUT_SECS),
+            tarpit: DripTarpit::default(),
+            limiter: Arc::new(Mutex::new(InboundRateLimiter::default())),
+            ack_registry: InboundAckRegistry::new(),
+            outbound_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_OUTBOUND)),
+        })
+    }
+
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.load(Ordering::SeqCst)
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
+    pub fn has_active_session(&self) -> bool {
+        self.has_session.load(Ordering::SeqCst) && self.control_session.is_some()
+    }
+
+    fn dispatch_handle(&self) -> TransportDispatchHandle {
+        TransportDispatchHandle {
+            config: self.config.clone(),
+            session_id: self.session_id.clone(),
+            bus4_tx: self.bus4_tx.clone(),
+            frozen: Arc::clone(&self.frozen),
+            shutdown: Arc::clone(&self.shutdown),
+            has_session: Arc::clone(&self.has_session),
+            ack_timeout: self.ack_timeout,
+            io_timeout: self.io_timeout,
+            stream_connect_timeout: self.stream_connect_timeout,
+            outbound_slots: Arc::clone(&self.outbound_slots),
+        }
+    }
+
+    /// Probes the persistent SAMv3 control socket without blocking.
+    /// Drops `control_session` and returns `false` if the bridge closed or errored.
+    pub fn check_control_session_alive(&mut self) -> bool {
+        let Some(ref session) = self.control_session else {
+            self.has_session.store(false, Ordering::SeqCst);
+            return false;
+        };
+        let mut probe = [0u8; 1];
+        match session.control_stream.get_ref().try_read(&mut probe) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => true,
+            Ok(0) | Err(_) => {
+                self.control_session = None;
+                self.has_session.store(false, Ordering::SeqCst);
+                false
+            }
+            Ok(_) => true,
+        }
+    }
+
+    pub fn tarpit(&self) -> &DripTarpit {
+        &self.tarpit
+    }
+
+    pub fn set_tarpit(&mut self, tarpit: DripTarpit) {
+        self.tarpit = tarpit;
+    }
+
+    pub fn set_rate_limiter(&mut self, limiter: InboundRateLimiter) {
+        self.limiter = Arc::new(Mutex::new(limiter));
+    }
+
+    pub fn set_ack_timeout(&mut self, timeout: Duration) {
+        self.ack_timeout = timeout;
+    }
+
+    pub fn set_io_timeout(&mut self, timeout: Duration) {
+        self.io_timeout = timeout;
+    }
+
+    pub fn set_stream_connect_timeout(&mut self, timeout: Duration) {
+        self.stream_connect_timeout = timeout;
+    }
+
+    pub fn ack_registry(&self) -> &InboundAckRegistry {
+        &self.ack_registry
+    }
+
+    /// Freezes all network egress/ingress immediately, rejects pending inbound ACKs,
+    /// and drops any live SAMv3 session.
+    pub fn freeze(&mut self) {
+        self.frozen.store(true, Ordering::SeqCst);
+        self.has_session.store(false, Ordering::SeqCst);
+        self.control_session = None;
+        self.ack_registry.reject_all();
+    }
+
+    /// Starts the persistent SAMv3 control session using Bus 1's dedicated transport
+    /// destination material, zeroizes the material, and notifies Bus 4 of our public destination.
+    pub async fn start_sam_session(
+        &mut self,
+        material: SamSessionMaterial,
+    ) -> Result<String, TransportError> {
+        if self.is_frozen() || self.is_shutdown() {
+            return Err(TransportError::Frozen);
+        }
+        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
+            .with_io_timeout(self.io_timeout);
+        let session = driver.open_control_session(material).await?;
+        let local_dest = session.local_destination().to_owned();
+        self.control_session = Some(session);
+        self.has_session.store(true, Ordering::SeqCst);
+
+        emit_bus4(
+            &self.bus4_tx,
+            TransportEvent::SessionReady {
+                local_destination: local_dest.clone(),
+            },
+        )
+        .await?;
+        Ok(local_dest)
+    }
+
+    /// Accepts and handles one inbound `STREAM ACCEPT` peer connection over `127.0.0.1:7656`
+    /// (opening zero local listening ports).
+    pub async fn accept_one_sam_inbound(&mut self) -> Result<InboundOutcome, TransportError> {
+        if self.is_frozen() || self.is_shutdown() {
+            return Err(TransportError::Frozen);
+        }
+        if !self.has_active_session() {
+            return Err(TransportError::SessionNotActive);
+        }
+
+        let driver = I2pSamDriver::new(&self.config, self.session_id.clone())?
+            .with_io_timeout(self.io_timeout);
+        let (peer_dest, mut stream) = driver.accept_inbound_stream().await?;
+        let allowed = self
+            .limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .allow(Some(&peer_dest), Instant::now());
+
+        process_inbound_peer_stream(
+            &mut stream,
+            Some(peer_dest),
+            allowed,
+            &self.tarpit,
+            self.header_timeout,
+            self.ack_timeout,
+            &self.ack_registry,
+            &self.bus4_tx,
+        )
+        .await
+    }
+
+    /// Spawns a background task that continuously accepts inbound SAMv3 streams and handles
+    /// each one concurrently so simultaneous sends and receives never block each other.
+    pub fn spawn_inbound_accept_loop(&self) -> tokio::task::JoinHandle<()> {
+        let config = self.config.clone();
+        let session_id = self.session_id.clone();
+        let frozen = Arc::clone(&self.frozen);
+        let shutdown = Arc::clone(&self.shutdown);
+        let has_session = Arc::clone(&self.has_session);
+        let limiter = Arc::clone(&self.limiter);
+        let tarpit = self.tarpit.clone();
+        let ack_registry = self.ack_registry.clone();
+        let bus4_tx = self.bus4_tx.clone();
+        let header_timeout = self.header_timeout;
+        let ack_timeout = self.ack_timeout;
+        let io_timeout = self.io_timeout;
+
+        tokio::spawn(async move {
+            while !frozen.load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst) {
+                if !has_session.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                let Ok(driver) = I2pSamDriver::new(&config, session_id.clone()) else {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                };
+                let driver = driver.with_io_timeout(io_timeout);
+                let Ok((peer_dest, mut stream)) = driver.accept_inbound_stream().await else {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                };
+                let allowed = limiter
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .allow(Some(&peer_dest), Instant::now());
+                let tarpit_clone = tarpit.clone();
+                let ack_clone = ack_registry.clone();
+                let bus4_clone = bus4_tx.clone();
+                tokio::spawn(async move {
+                    let _ = process_inbound_peer_stream(
+                        &mut stream,
+                        Some(peer_dest),
+                        allowed,
+                        &tarpit_clone,
+                        header_timeout,
+                        ack_timeout,
+                        &ack_clone,
+                        &bus4_clone,
+                    )
+                    .await;
+                });
+            }
+        })
+    }
+
+    /// Dispatches an opaque packet over its resolved overlay driver, reporting
+    /// `OutboundWaiting` before transit and `PeerAcked` only after an explicit
+    /// application-level ACK frame matching `packet.msg_id` is received.
+    pub async fn dispatch_packet(&self, packet: &OpaquePacket) -> Result<(), TransportError> {
+        self.dispatch_handle().dispatch_packet(packet).await
+    }
 
     /// Processes an inbound typed Bus 3 message.
     pub async fn handle_bus_message(&mut self, msg: Bus3Message) -> Result<(), TransportError> {
@@ -1460,21 +1564,37 @@ impl TransportRouter {
             }
             Bus3Message::Shutdown => {
                 self.freeze();
-                self.shutdown = true;
+                self.shutdown.store(true, Ordering::SeqCst);
                 Ok(())
             }
         }
     }
 
     /// Runs the Bus 3 message loop until `bus3_rx` closes or `Bus3Message::Shutdown` arrives.
+    /// Outbound sends run concurrently on bounded Tokio tasks so an in-flight send never
+    /// blocks `InboundDecision`, `FreezeTransport`, or `Shutdown`.
     pub async fn run(
         &mut self,
         mut bus3_rx: mpsc::Receiver<Bus3Message>,
     ) -> Result<(), TransportError> {
         while let Some(msg) = bus3_rx.recv().await {
-            let _ = self.handle_bus_message(msg).await;
-            if self.shutdown {
-                break;
+            match msg {
+                Bus3Message::QueueOutbound(packet) => {
+                    let handle = self.dispatch_handle();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = handle.outbound_slots.clone().acquire_owned().await
+                        else {
+                            return;
+                        };
+                        let _ = handle.dispatch_packet(&packet).await;
+                    });
+                }
+                other => {
+                    let _ = self.handle_bus_message(other).await;
+                    if self.is_shutdown() {
+                        break;
+                    }
+                }
             }
         }
         Ok(())
@@ -2884,5 +3004,63 @@ mod tests {
             reply.is_empty(),
             "must never ACK a message rejected by sync.rs"
         );
+    }
+
+    #[tokio::test]
+    async fn outbound_send_in_flight_does_not_stall_inbound_ack_decision() {
+        let slow_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind slow proxy");
+        let slow_addr = slow_listener.local_addr().expect("slow addr");
+        let _slow_server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = slow_listener.accept().await {
+                // Accept SOCKS5 greeting and stall before replying so outbound send stays in flight.
+                let mut buf = [0u8; 3];
+                let _ = sock.read_exact(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+
+        let (bus4_tx, _bus4_rx) = mpsc::channel(16);
+        let (bus3_tx, bus3_rx) = mpsc::channel(16);
+        let mut router =
+            TransportRouter::new(TransportConfig::default(), "conctest", bus4_tx).expect("router");
+        router.set_io_timeout(Duration::from_secs(2));
+        let registry = router.ack_registry().clone();
+
+        let in_msg_id = [0x77u8; 32];
+        let (receipt_id, decision_rx, _guard) = registry.register(in_msg_id);
+
+        let router_task = tokio::spawn(async move { router.run(bus3_rx).await });
+
+        // Queue a slow outbound send first, then immediately send an InboundDecision.
+        bus3_tx
+            .send(Bus3Message::QueueOutbound(OpaquePacket {
+                msg_id: [0x88u8; 32],
+                destination: "slowpeer.onion".to_owned(),
+                route_override: Some(format!("socks5://{slow_addr}")),
+                ciphertext_frame: b"outbound".to_vec(),
+            }))
+            .await
+            .expect("queue slow outbound");
+
+        bus3_tx
+            .send(Bus3Message::InboundDecision {
+                receipt_id,
+                msg_id: in_msg_id,
+                accepted: true,
+            })
+            .await
+            .expect("send inbound decision");
+
+        // Must resolve almost instantaneously despite the slow outbound send.
+        let verdict = tokio::time::timeout(Duration::from_millis(300), decision_rx)
+            .await
+            .expect("inbound decision must not stall behind outbound send")
+            .expect("oneshot ok");
+        assert!(verdict);
+
+        let _ = bus3_tx.send(Bus3Message::Shutdown).await;
+        let _ = router_task.await;
     }
 }

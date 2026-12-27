@@ -37,7 +37,17 @@ impl DeliveryStatus {
 }
 
 const CONTACT_PAYLOAD_MAGIC: [u8; 4] = *b"OCNT";
-const CONTACT_PAYLOAD_VERSION: u8 = 1;
+const CONTACT_PAYLOAD_VERSION_V1: u8 = 1;
+const CONTACT_PAYLOAD_VERSION: u8 = 2;
+const OUTBOX_DEST_MAGIC: [u8; 4] = *b"ODST";
+const OUTBOX_DEST_VERSION: u8 = 1;
+const OUTBOX_FALLBACK_TAG_CONTEXT: &str = "oort.db.outboxtag.v1";
+
+/// Computes a deterministic 32-byte BLAKE3 tag for indexing outbox rows when no
+/// Vault storage key is in scope (e.g., Bus 2 channel dispatch).
+pub fn fallback_outbox_tag(destination: &str) -> [u8; MSG_ID_LEN] {
+    blake3::derive_key(OUTBOX_FALLBACK_TAG_CONTEXT, destination.trim().as_bytes())
+}
 
 /// Plaintext contact fields held strictly in Bus 1 / Bus 5 RAM before encryption.
 /// Serialized deterministically into `ContactRecord.ciphertext` (never stored readable in SQLite).
@@ -46,6 +56,8 @@ pub struct ContactPayload {
     pub nickname: String,
     pub destination: String,
     pub route_override: Option<String>,
+    pub signing_public: [u8; 32],
+    pub x25519_public: [u8; 32],
 }
 
 impl ContactPayload {
@@ -68,7 +80,7 @@ impl ContactPayload {
             None => 0,
         };
 
-        let cap = 4 + 1 + 2 + nick.len() + 2 + dest.len() + 1 + 2 + route_len as usize;
+        let cap = 4 + 1 + 2 + nick.len() + 2 + dest.len() + 1 + 2 + route_len as usize + 64;
         let mut out = Vec::with_capacity(cap);
         out.extend_from_slice(&CONTACT_PAYLOAD_MAGIC);
         out.push(CONTACT_PAYLOAD_VERSION);
@@ -87,16 +99,21 @@ impl ContactPayload {
                 out.extend_from_slice(&0u16.to_be_bytes());
             }
         }
+        out.extend_from_slice(&self.signing_public);
+        out.extend_from_slice(&self.x25519_public);
         Ok(out)
     }
 
-    /// Decodes a canonical `ContactPayload` blob decrypted by Bus 1.
+    /// Decodes a canonical `ContactPayload` blob decrypted by Bus 1 (supports v1 and v2).
     pub fn decode(bytes: &[u8]) -> Result<Self, DbError> {
-        if bytes.len() < 4 + 1 + 2 + 2 + 1 + 2
-            || bytes[0..4] != CONTACT_PAYLOAD_MAGIC
-            || bytes[4] != CONTACT_PAYLOAD_VERSION
-        {
+        if bytes.len() < 4 + 1 + 2 + 2 + 1 + 2 || bytes[0..4] != CONTACT_PAYLOAD_MAGIC {
             return Err(DbError::CorruptRecord("invalid contact payload header"));
+        }
+        let version = bytes[4];
+        if version != CONTACT_PAYLOAD_VERSION_V1 && version != CONTACT_PAYLOAD_VERSION {
+            return Err(DbError::CorruptRecord(
+                "unsupported contact payload version",
+            ));
         }
 
         let mut cursor = 5usize;
@@ -121,12 +138,111 @@ impl ContactPayload {
             _ => return Err(DbError::CorruptRecord("invalid contact route flag")),
         };
 
+        let (signing_public, x25519_public) = if version == CONTACT_PAYLOAD_VERSION {
+            let end = cursor
+                .checked_add(64)
+                .ok_or(DbError::CorruptRecord("contact payload overflow"))?;
+            if end > bytes.len() {
+                return Err(DbError::CorruptRecord("truncated contact identity keys"));
+            }
+            let sig_pk = to_fixed_array::<32>(&bytes[cursor..cursor + 32], "contact signing key")?;
+            let x_pk =
+                to_fixed_array::<32>(&bytes[cursor + 32..cursor + 64], "contact x25519 key")?;
+            cursor = end;
+            (sig_pk, x_pk)
+        } else {
+            ([0u8; 32], [0u8; 32])
+        };
+
         if cursor != bytes.len() {
             return Err(DbError::CorruptRecord("trailing bytes in contact payload"));
         }
 
         Ok(Self {
             nickname,
+            destination,
+            route_override,
+            signing_public,
+            x25519_public,
+        })
+    }
+}
+
+/// Plaintext outbox destination fields serialized before Bus 1 AEAD sealing so peer
+/// overlay addresses are never stored readable inside `oort.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxDestinationPayload {
+    pub destination: String,
+    pub route_override: Option<String>,
+}
+
+impl OutboxDestinationPayload {
+    pub fn encode(&self) -> Result<Vec<u8>, DbError> {
+        let dest = self.destination.as_bytes();
+        if dest.is_empty() {
+            return Err(DbError::CorruptRecord("outbox destination is empty"));
+        }
+        let dest_len = u16::try_from(dest.len())
+            .map_err(|_| DbError::CorruptRecord("outbox destination too long"))?;
+        let route_bytes = self.route_override.as_deref().map(str::as_bytes);
+        let route_len = match route_bytes {
+            Some(r) => u16::try_from(r.len())
+                .map_err(|_| DbError::CorruptRecord("outbox route too long"))?,
+            None => 0,
+        };
+
+        let mut out = Vec::with_capacity(4 + 1 + 2 + dest.len() + 1 + 2 + route_len as usize);
+        out.extend_from_slice(&OUTBOX_DEST_MAGIC);
+        out.push(OUTBOX_DEST_VERSION);
+        out.extend_from_slice(&dest_len.to_be_bytes());
+        out.extend_from_slice(dest);
+        match route_bytes {
+            Some(r) => {
+                out.push(1);
+                out.extend_from_slice(&route_len.to_be_bytes());
+                out.extend_from_slice(r);
+            }
+            None => {
+                out.push(0);
+                out.extend_from_slice(&0u16.to_be_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DbError> {
+        if bytes.len() < 4 + 1 + 2 + 1 + 2
+            || bytes[0..4] != OUTBOX_DEST_MAGIC
+            || bytes[4] != OUTBOX_DEST_VERSION
+        {
+            return Err(DbError::CorruptRecord("invalid outbox destination header"));
+        }
+        let mut cursor = 5usize;
+        let dest_len = read_u16_be(bytes, &mut cursor)? as usize;
+        if dest_len == 0 {
+            return Err(DbError::CorruptRecord("outbox destination is empty"));
+        }
+        let destination = read_utf8(bytes, &mut cursor, dest_len, "outbox destination")?;
+
+        if cursor >= bytes.len() {
+            return Err(DbError::CorruptRecord("truncated outbox route flag"));
+        }
+        let has_route = bytes[cursor];
+        cursor += 1;
+        let route_len = read_u16_be(bytes, &mut cursor)? as usize;
+        let route_override = match has_route {
+            0 if route_len == 0 => None,
+            1 => Some(read_utf8(bytes, &mut cursor, route_len, "outbox route")?),
+            _ => return Err(DbError::CorruptRecord("invalid outbox route flag")),
+        };
+
+        if cursor != bytes.len() {
+            return Err(DbError::CorruptRecord(
+                "trailing bytes in outbox destination payload",
+            ));
+        }
+
+        Ok(Self {
             destination,
             route_override,
         })
@@ -157,17 +273,28 @@ pub struct MessageRecord {
     pub status: DeliveryStatus,
 }
 
-/// Queued ciphertext packet awaiting peer delivery.
+/// Queued ciphertext packet awaiting peer delivery with encrypted destination metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxRecord {
     pub msg_id: [u8; MSG_ID_LEN],
     pub conversation_id: String,
-    pub destination: String,
+    pub destination_tag: [u8; MSG_ID_LEN],
+    pub dest_nonce: [u8; NONCE_LEN],
+    pub dest_ciphertext: Vec<u8>,
     pub nonce: [u8; NONCE_LEN],
     pub packet_blob: Vec<u8>,
     pub status: DeliveryStatus,
     pub attempts: u32,
     pub queued_at: i64,
+    pub updated_at: i64,
+}
+
+/// Encrypted Double Ratchet state persisted per peer so lock/restart never reuses keys.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RatchetRecord {
+    pub peer_id: String,
+    pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
     pub updated_at: i64,
 }
 
@@ -212,9 +339,10 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
-    /// Returns the OS-standard local data path for `oort.sqlite`.
+    /// Returns the OS-standard local data path for `vault/oort.sqlite`.
     pub fn default_db_path() -> Option<PathBuf> {
-        ProjectDirs::from("org", "oort", "oort").map(|dirs| dirs.data_local_dir().join(DB_FILENAME))
+        ProjectDirs::from("org", "oort", "oort")
+            .map(|dirs| dirs.data_local_dir().join("vault").join(DB_FILENAME))
     }
 
     /// Opens or creates the local SQLite database at the OS-standard user path.
@@ -276,18 +404,27 @@ impl LocalStore {
             CREATE TABLE IF NOT EXISTS outbox (
                 msg_id BLOB NOT NULL,
                 conversation_id TEXT NOT NULL,
-                destination TEXT NOT NULL,
+                destination_tag BLOB NOT NULL,
+                dest_nonce BLOB NOT NULL,
+                dest_ciphertext BLOB NOT NULL,
                 nonce BLOB NOT NULL,
                 packet_blob BLOB NOT NULL,
                 delivery_status INTEGER NOT NULL,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 queued_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL,
-                PRIMARY KEY (msg_id, destination)
+                PRIMARY KEY (msg_id, destination_tag)
             );
 
             CREATE INDEX IF NOT EXISTS idx_outbox_status_queued
                 ON outbox (delivery_status, queued_at);
+
+            CREATE TABLE IF NOT EXISTS ratchets (
+                peer_id TEXT PRIMARY KEY NOT NULL,
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
             ",
         )?;
 
@@ -313,6 +450,42 @@ impl LocalStore {
                     verified INTEGER NOT NULL DEFAULT 0,
                     created_at INTEGER NOT NULL
                 );
+                VACUUM;
+                ",
+            )?;
+        }
+
+        // Scrub and replace any pre-release plaintext `outbox` table containing a `destination` column.
+        let mut outbox_col_stmt = conn.prepare("PRAGMA table_info(outbox);")?;
+        let outbox_col_names = outbox_col_stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut has_legacy_outbox = false;
+        for col in outbox_col_names {
+            if col? == "destination" {
+                has_legacy_outbox = true;
+                break;
+            }
+        }
+        drop(outbox_col_stmt);
+        if has_legacy_outbox {
+            conn.execute_batch(
+                "
+                DROP TABLE outbox;
+                CREATE TABLE outbox (
+                    msg_id BLOB NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    destination_tag BLOB NOT NULL,
+                    dest_nonce BLOB NOT NULL,
+                    dest_ciphertext BLOB NOT NULL,
+                    nonce BLOB NOT NULL,
+                    packet_blob BLOB NOT NULL,
+                    delivery_status INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    queued_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (msg_id, destination_tag)
+                );
+                CREATE INDEX IF NOT EXISTS idx_outbox_status_queued
+                    ON outbox (delivery_status, queued_at);
                 VACUUM;
                 ",
             )?;
@@ -510,6 +683,118 @@ impl LocalStore {
         Ok(digests)
     }
 
+    /// Lists a bounded page of BLAKE3 message digests ordered by `msg_id ASC`
+    /// along with the total message count for that conversation.
+    pub fn list_message_digests_page(
+        &self,
+        conversation_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<(Vec<[u8; 32]>, usize), DbError> {
+        let total_i64: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?1",
+            params![conversation_id],
+            |row| row.get(0),
+        )?;
+        let total = usize::try_from(total_i64).unwrap_or(0);
+        let limit_i64 = i64::try_from(limit).unwrap_or(0);
+        let offset_i64 = i64::try_from(offset).unwrap_or(0);
+
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT msg_id
+            FROM messages
+            WHERE conversation_id = ?1
+            ORDER BY msg_id ASC
+            LIMIT ?2 OFFSET ?3
+            ",
+        )?;
+        let rows = stmt.query_map(params![conversation_id, limit_i64, offset_i64], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })?;
+        let mut digests = Vec::new();
+        for row in rows {
+            let raw_id = row?;
+            digests.push(to_fixed_array::<MSG_ID_LEN>(
+                &raw_id,
+                "digest msg_id length",
+            )?);
+        }
+        Ok((digests, total))
+    }
+
+    /// Replaces a message's stored ciphertext/nonce in place (used to re-seal inbound
+    /// ratchet messages under the local `storage_key` so history stays readable).
+    pub fn replace_message_ciphertext(
+        &self,
+        msg_id: &[u8; MSG_ID_LEN],
+        nonce: &[u8; NONCE_LEN],
+        ciphertext: &[u8],
+    ) -> Result<bool, DbError> {
+        let changed = self.conn.execute(
+            "UPDATE messages SET nonce = ?1, ciphertext = ?2 WHERE msg_id = ?3",
+            params![nonce.as_slice(), ciphertext, msg_id.as_slice()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Inserts or updates an encrypted per-peer Double Ratchet state blob.
+    pub fn upsert_ratchet(&self, rec: &RatchetRecord) -> Result<(), DbError> {
+        if rec.peer_id.is_empty() || rec.ciphertext.is_empty() {
+            return Err(DbError::CorruptRecord("empty ratchet record"));
+        }
+        self.conn.execute(
+            "
+            INSERT INTO ratchets (peer_id, nonce, ciphertext, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(peer_id) DO UPDATE SET
+                nonce = excluded.nonce,
+                ciphertext = excluded.ciphertext,
+                updated_at = excluded.updated_at
+            ",
+            params![
+                rec.peer_id,
+                rec.nonce.as_slice(),
+                rec.ciphertext.as_slice(),
+                rec.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Lists all persisted encrypted per-peer Double Ratchet states.
+    pub fn list_ratchets(&self) -> Result<Vec<RatchetRecord>, DbError> {
+        let mut stmt = self.conn.prepare(
+            "
+            SELECT peer_id, nonce, ciphertext, updated_at
+            FROM ratchets
+            ORDER BY peer_id ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Vec<u8>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (peer_id, raw_nonce, ciphertext, updated_at) = row?;
+            if ciphertext.is_empty() {
+                return Err(DbError::CorruptRecord("empty ratchet ciphertext"));
+            }
+            out.push(RatchetRecord {
+                peer_id,
+                nonce: to_fixed_array::<NONCE_LEN>(&raw_nonce, "ratchet nonce length")?,
+                ciphertext,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
     /// Updates a message's 3-stage delivery status (`Saved`, `Waiting`, `Delivered`).
     pub fn update_message_status(
         &self,
@@ -523,20 +808,27 @@ impl LocalStore {
         Ok(changed > 0)
     }
 
-    /// Enqueues a pre-encrypted ciphertext packet in the local outbox.
+    /// Enqueues a pre-encrypted ciphertext packet in the local outbox (rejecting empty destination ciphertext).
     pub fn enqueue_outbox(&self, entry: &OutboxRecord) -> Result<(), DbError> {
+        if entry.dest_ciphertext.is_empty() {
+            return Err(DbError::CorruptRecord(
+                "empty outbox destination ciphertext",
+            ));
+        }
         self.conn.execute(
             "
             INSERT OR REPLACE INTO outbox (
-                msg_id, conversation_id, destination, nonce, packet_blob,
-                delivery_status, attempts, queued_at, updated_at
+                msg_id, conversation_id, destination_tag, dest_nonce, dest_ciphertext,
+                nonce, packet_blob, delivery_status, attempts, queued_at, updated_at
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
             ",
             params![
                 entry.msg_id.as_slice(),
                 entry.conversation_id,
-                entry.destination,
+                entry.destination_tag.as_slice(),
+                entry.dest_nonce.as_slice(),
+                entry.dest_ciphertext.as_slice(),
                 entry.nonce.as_slice(),
                 entry.packet_blob.as_slice(),
                 entry.status.as_i64(),
@@ -552,11 +844,11 @@ impl LocalStore {
     pub fn list_pending_outbox(&self) -> Result<Vec<OutboxRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             "
-            SELECT msg_id, conversation_id, destination, nonce, packet_blob,
-                   delivery_status, attempts, queued_at, updated_at
+            SELECT msg_id, conversation_id, destination_tag, dest_nonce, dest_ciphertext,
+                   nonce, packet_blob, delivery_status, attempts, queued_at, updated_at
             FROM outbox
             WHERE delivery_status != ?1
-            ORDER BY queued_at ASC, msg_id ASC, destination ASC
+            ORDER BY queued_at ASC, msg_id ASC, destination_tag ASC
             ",
         )?;
 
@@ -564,13 +856,15 @@ impl LocalStore {
             Ok((
                 row.get::<_, Vec<u8>>(0)?,
                 row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
+                row.get::<_, Vec<u8>>(2)?,
                 row.get::<_, Vec<u8>>(3)?,
                 row.get::<_, Vec<u8>>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, Vec<u8>>(6)?,
                 row.get::<_, i64>(7)?,
                 row.get::<_, i64>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, i64>(10)?,
             ))
         })?;
 
@@ -579,7 +873,9 @@ impl LocalStore {
             let (
                 raw_id,
                 conversation_id,
-                destination,
+                raw_dest_tag,
+                raw_dest_nonce,
+                dest_ciphertext,
                 raw_nonce,
                 packet_blob,
                 raw_status,
@@ -587,12 +883,25 @@ impl LocalStore {
                 queued_at,
                 updated_at,
             ) = row?;
+            if dest_ciphertext.is_empty() {
+                return Err(DbError::CorruptRecord(
+                    "empty outbox destination ciphertext",
+                ));
+            }
             let attempts = u32::try_from(raw_attempts)
                 .map_err(|_| DbError::CorruptRecord("outbox attempts out of range"))?;
             entries.push(OutboxRecord {
                 msg_id: to_fixed_array::<MSG_ID_LEN>(&raw_id, "outbox msg_id length")?,
                 conversation_id,
-                destination,
+                destination_tag: to_fixed_array::<MSG_ID_LEN>(
+                    &raw_dest_tag,
+                    "outbox destination tag length",
+                )?,
+                dest_nonce: to_fixed_array::<NONCE_LEN>(
+                    &raw_dest_nonce,
+                    "outbox destination nonce length",
+                )?,
+                dest_ciphertext,
                 nonce: to_fixed_array::<NONCE_LEN>(&raw_nonce, "outbox nonce length")?,
                 packet_blob,
                 status: DeliveryStatus::from_i64(raw_status)?,
@@ -604,13 +913,13 @@ impl LocalStore {
         Ok(entries)
     }
 
-    /// Atomically updates an outbox entry's per-peer delivery status for `(msg_id, destination)`
+    /// Atomically updates an outbox entry's per-peer delivery status for `(msg_id, destination_tag)`
     /// and promotes the parent `messages` row to `Delivered` only once every peer row for `msg_id`
     /// has reached `Delivered`.
     pub fn update_outbox_status(
         &mut self,
         msg_id: &[u8; MSG_ID_LEN],
-        destination: &str,
+        destination_tag: &[u8; MSG_ID_LEN],
         status: DeliveryStatus,
         increment_attempts: bool,
         updated_at: i64,
@@ -622,14 +931,14 @@ impl LocalStore {
             SET delivery_status = ?1,
                 attempts = attempts + ?2,
                 updated_at = ?3
-            WHERE msg_id = ?4 AND destination = ?5
+            WHERE msg_id = ?4 AND destination_tag = ?5
             ",
             params![
                 status.as_i64(),
                 i64::from(increment_attempts),
                 updated_at,
                 msg_id.as_slice(),
-                destination,
+                destination_tag.as_slice(),
             ],
         )?;
 
@@ -689,9 +998,10 @@ impl LocalStore {
                 increment_attempts,
                 updated_at,
             } => {
+                let tag = fallback_outbox_tag(&destination);
                 let _ = self.update_outbox_status(
                     &msg_id,
-                    &destination,
+                    &tag,
                     status,
                     increment_attempts,
                     updated_at,
@@ -795,6 +1105,8 @@ mod tests {
             nickname: "Ada Lovelace".to_owned(),
             destination: "exampledestination.b32.i2p".to_owned(),
             route_override: Some("tor".to_owned()),
+            signing_public: [0x11u8; 32],
+            x25519_public: [0x22u8; 32],
         };
         let encoded = payload.encode().expect("encode contact payload");
         let decoded = ContactPayload::decode(&encoded).expect("decode contact payload");
@@ -905,7 +1217,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_plaintext_contacts_table_is_scrubbed_and_migrated() {
+    fn legacy_plaintext_contacts_and_outbox_tables_are_scrubbed_and_migrated() {
         let unique = format!("oortdbmigratetest{}", std::process::id());
         let dir = std::env::temp_dir().join(unique);
         fs::create_dir_all(&dir).expect("create dir");
@@ -925,9 +1237,23 @@ mod tests {
                 );
                 INSERT INTO contacts (id, nickname, destination, verified, route_override, created_at)
                 VALUES ('old1', 'LegacySecretName', 'oldpeer.b32.i2p', 0, NULL, 100);
+                CREATE TABLE outbox (
+                    msg_id BLOB NOT NULL,
+                    conversation_id TEXT NOT NULL,
+                    destination TEXT NOT NULL,
+                    nonce BLOB NOT NULL,
+                    packet_blob BLOB NOT NULL,
+                    delivery_status INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    queued_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (msg_id, destination)
+                );
+                INSERT INTO outbox (msg_id, conversation_id, destination, nonce, packet_blob, delivery_status, attempts, queued_at, updated_at)
+                VALUES (X'01', 'c1', 'legacyoutbox.b32.i2p', X'02', X'03', 0, 0, 100, 100);
                 ",
             )
-            .expect("seed legacy plaintext contact");
+            .expect("seed legacy plaintext rows");
         }
 
         let store = LocalStore::open_at(&db_path).expect("migrate legacy db");
@@ -935,6 +1261,12 @@ mod tests {
             store
                 .list_contacts()
                 .expect("empty encrypted contacts")
+                .is_empty()
+        );
+        assert!(
+            store
+                .list_pending_outbox()
+                .expect("empty encrypted outbox")
                 .is_empty()
         );
         store.flush_wal().expect("flush wal");
@@ -950,6 +1282,11 @@ mod tests {
             !raw_db
                 .windows(b"oldpeer.b32.i2p".len())
                 .any(|w| w == b"oldpeer.b32.i2p")
+        );
+        assert!(
+            !raw_db
+                .windows(b"legacyoutbox.b32.i2p".len())
+                .any(|w| w == b"legacyoutbox.b32.i2p")
         );
         let _ = fs::remove_dir_all(&dir);
     }
@@ -992,9 +1329,61 @@ mod tests {
     }
 
     #[test]
+    fn digests_paginate_past_512_and_ratchets_round_trip() {
+        let store = LocalStore::open_in_memory().expect("open in-memory db");
+        for i in 0..550u32 {
+            let msg = MessageRecord {
+                msg_id: sample_digest(&i.to_be_bytes()),
+                conversation_id: "big-chat".to_owned(),
+                nonce: [i as u8; 12],
+                ciphertext: vec![0x42],
+                timestamp: 1_000 + i64::from(i),
+                status: DeliveryStatus::Saved,
+            };
+            store.insert_message(&msg).expect("insert");
+        }
+
+        let (page1, total1) = store
+            .list_message_digests_page("big-chat", 0, 512)
+            .expect("page1");
+        let (page2, total2) = store
+            .list_message_digests_page("big-chat", 512, 512)
+            .expect("page2");
+        assert_eq!(total1, 550);
+        assert_eq!(total2, 550);
+        assert_eq!(page1.len(), 512);
+        assert_eq!(page2.len(), 38);
+        assert!(page1.last().unwrap() < page2.first().unwrap());
+
+        let rec = RatchetRecord {
+            peer_id: "peer-1".to_owned(),
+            nonce: [3u8; 12],
+            ciphertext: vec![9, 8, 7, 6],
+            updated_at: 2_000,
+        };
+        store.upsert_ratchet(&rec).expect("upsert ratchet");
+        assert_eq!(store.list_ratchets().expect("list ratchets"), vec![rec]);
+    }
+
+    #[test]
     fn outbox_enqueue_and_delivery_status_transitions() {
-        let mut store = LocalStore::open_in_memory().expect("open in-memory db");
+        use crate::vault::{TarpitPolicy, VaultEnclave};
+
+        let unique = format!("oortdboutboxtest{}", std::process::id());
+        let dir = std::env::temp_dir().join(unique);
+        let db_path = dir.join("oort.sqlite");
+        let mut store = LocalStore::open_at(&db_path).expect("open file-backed db");
         let id = sample_digest(b"outbox-packet-1");
+
+        let fast_policy = TarpitPolicy {
+            base_memory_kib: 1_024,
+            max_memory_kib: 4_096,
+            base_iterations: 1,
+            max_extra_iterations: 2,
+            parallelism: 1,
+        };
+        let mut enclave = VaultEnclave::new(fast_policy);
+        enclave.create(b"outbox-pw", None, false).expect("create");
 
         let msg = MessageRecord {
             msg_id: id,
@@ -1004,10 +1393,22 @@ mod tests {
             timestamp: 500,
             status: DeliveryStatus::Saved,
         };
+        let dest_a_raw = OutboxDestinationPayload {
+            destination: "peera.b32.i2p".to_owned(),
+            route_override: None,
+        }
+        .encode()
+        .expect("encode dest a");
+        let tag_a = fallback_outbox_tag("peera.b32.i2p");
+        let sealed_a = enclave
+            .encrypt_outbox_destination(&id, "conv-b", &tag_a, &dest_a_raw)
+            .expect("seal dest a");
         let outbox_peer_a = OutboxRecord {
             msg_id: id,
             conversation_id: "conv-b".to_owned(),
-            destination: "peera.b32.i2p".to_owned(),
+            destination_tag: tag_a,
+            dest_nonce: sealed_a.nonce,
+            dest_ciphertext: sealed_a.ciphertext,
             nonce: [7u8; 12],
             packet_blob: vec![0x10, 0x20, 0x30],
             status: DeliveryStatus::Saved,
@@ -1015,8 +1416,21 @@ mod tests {
             queued_at: 500,
             updated_at: 500,
         };
-        let outbox_peer_b = OutboxRecord {
+
+        let dest_b_raw = OutboxDestinationPayload {
             destination: "peerb.b32.i2p".to_owned(),
+            route_override: None,
+        }
+        .encode()
+        .expect("encode dest b");
+        let tag_b = fallback_outbox_tag("peerb.b32.i2p");
+        let sealed_b = enclave
+            .encrypt_outbox_destination(&id, "conv-b", &tag_b, &dest_b_raw)
+            .expect("seal dest b");
+        let outbox_peer_b = OutboxRecord {
+            destination_tag: tag_b,
+            dest_nonce: sealed_b.nonce,
+            dest_ciphertext: sealed_b.ciphertext,
             ..outbox_peer_a.clone()
         };
 
@@ -1029,6 +1443,20 @@ mod tests {
         store
             .handle_bus_message(Bus2Message::EnqueueOutbox(outbox_peer_b))
             .expect("enqueue outbox peer b via bus");
+        store.flush_wal().expect("flush wal");
+
+        // Verify peer addresses never appear in plaintext inside oort.sqlite.
+        let raw_db = fs::read(&db_path).expect("read sqlite bytes");
+        assert!(
+            !raw_db
+                .windows(b"peera.b32.i2p".len())
+                .any(|w| w == b"peera.b32.i2p")
+        );
+        assert!(
+            !raw_db
+                .windows(b"peerb.b32.i2p".len())
+                .any(|w| w == b"peerb.b32.i2p")
+        );
 
         let pending = store.list_pending_outbox().expect("pending outbox");
         assert_eq!(pending.len(), 2);
@@ -1045,8 +1473,12 @@ mod tests {
             })
             .expect("mark waiting");
         let pending = store.list_pending_outbox().expect("pending waiting");
-        assert_eq!(pending[0].status, DeliveryStatus::Waiting);
-        assert_eq!(pending[0].attempts, 1);
+        let waiting_row = pending
+            .iter()
+            .find(|r| r.destination_tag == tag_a)
+            .expect("row a");
+        assert_eq!(waiting_row.status, DeliveryStatus::Waiting);
+        assert_eq!(waiting_row.attempts, 1);
 
         // First peer ACKs -> message stays Waiting until second peer also ACKs.
         store
@@ -1083,6 +1515,8 @@ mod tests {
 
         let msgs = store.list_messages("conv-b", 10).expect("list conv-b");
         assert_eq!(msgs[0].status, DeliveryStatus::Delivered);
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

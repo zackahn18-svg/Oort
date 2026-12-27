@@ -71,6 +71,7 @@ impl eframe::App for OortApp {
                     self.chat_ui.set_tamper_banner(reason, keys_wiped);
                 }
                 Bus5Message::NewEncryptedMessageAvailable { .. } => {
+                    self.chat_ui.mark_messages_dirty();
                     ui.ctx().request_repaint();
                 }
             }
@@ -87,7 +88,10 @@ impl eframe::App for OortApp {
             return;
         }
 
-        if let Some(decision) = self.chat_ui.show(ui, &mut self.config) {
+        if let Some(decision) = self
+            .chat_ui
+            .show_with_bridge(ui, &mut self.config, &self.bridge)
+        {
             let _ = self.bridge.send_owner_decision(decision);
         }
     }

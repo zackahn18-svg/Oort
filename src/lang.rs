@@ -97,6 +97,32 @@ pub enum TextKey {
     TamperWipedBanner,
     VerificationCodeLabel,
     SafetyNumberLabel,
+    VaultCreateTitle,
+    VaultUnlockTitle,
+    PassphraseLabel,
+    ConfirmPassphraseLabel,
+    EnableTotpLabel,
+    TotpCodeLabel,
+    CreateVaultButton,
+    UnlockVaultButton,
+    LockVaultButton,
+    TotpBackupTitle,
+    TotpBackupBody,
+    TotpBackupConfirmButton,
+    AddPeerButton,
+    AddPeerHeading,
+    InviteUriPlaceholder,
+    NicknamePlaceholder,
+    AddPeerConfirmButton,
+    MyInviteButton,
+    MyInviteHeading,
+    LocalDestinationPlaceholder,
+    GenerateInviteButton,
+    UnverifiedBadge,
+    MarkVerifiedButton,
+    MarkUnverifiedButton,
+    EmptyPeersHint,
+    EmptyChatHint,
 }
 
 /// Returns the static localized string for `lang` and `key`.
@@ -325,6 +351,124 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::En, TextKey::SafetyNumberLabel) => "Safety Number (60 digits)",
         (Language::Es, TextKey::SafetyNumberLabel) => "Número de seguridad (60 dígitos)",
         (Language::Zh, TextKey::SafetyNumberLabel) => "安全号码（60 位数字）",
+
+        (Language::En, TextKey::VaultCreateTitle) => "Create Local Vault",
+        (Language::Es, TextKey::VaultCreateTitle) => "Crear bóveda local",
+        (Language::Zh, TextKey::VaultCreateTitle) => "创建本地保险库",
+
+        (Language::En, TextKey::VaultUnlockTitle) => "Unlock Local Vault",
+        (Language::Es, TextKey::VaultUnlockTitle) => "Desbloquear bóveda local",
+        (Language::Zh, TextKey::VaultUnlockTitle) => "解锁本地保险库",
+
+        (Language::En, TextKey::PassphraseLabel) => "Passphrase",
+        (Language::Es, TextKey::PassphraseLabel) => "Frase de contraseña",
+        (Language::Zh, TextKey::PassphraseLabel) => "口令",
+
+        (Language::En, TextKey::ConfirmPassphraseLabel) => "Confirm passphrase",
+        (Language::Es, TextKey::ConfirmPassphraseLabel) => "Confirmar frase de contraseña",
+        (Language::Zh, TextKey::ConfirmPassphraseLabel) => "确认口令",
+
+        (Language::En, TextKey::EnableTotpLabel) => "Require 6-digit two-step code",
+        (Language::Es, TextKey::EnableTotpLabel) => "Requerir código de 6 dígitos",
+        (Language::Zh, TextKey::EnableTotpLabel) => "启用 6 位动态验证码",
+
+        (Language::En, TextKey::TotpCodeLabel) => "6-digit code (if enabled)",
+        (Language::Es, TextKey::TotpCodeLabel) => "Código de 6 dígitos (si está activo)",
+        (Language::Zh, TextKey::TotpCodeLabel) => "6 位验证码（如已启用）",
+
+        (Language::En, TextKey::CreateVaultButton) => "Create Vault",
+        (Language::Es, TextKey::CreateVaultButton) => "Crear bóveda",
+        (Language::Zh, TextKey::CreateVaultButton) => "创建保险库",
+
+        (Language::En, TextKey::UnlockVaultButton) => "Unlock",
+        (Language::Es, TextKey::UnlockVaultButton) => "Desbloquear",
+        (Language::Zh, TextKey::UnlockVaultButton) => "解锁",
+
+        (Language::En, TextKey::LockVaultButton) => "Lock Vault",
+        (Language::Es, TextKey::LockVaultButton) => "Bloquear bóveda",
+        (Language::Zh, TextKey::LockVaultButton) => "锁定保险库",
+
+        (Language::En, TextKey::TotpBackupTitle) => "Save Your Two-Step Secret",
+        (Language::Es, TextKey::TotpBackupTitle) => "Guarda tu secreto de dos pasos",
+        (Language::Zh, TextKey::TotpBackupTitle) => "请保存两步验证密钥",
+
+        (Language::En, TextKey::TotpBackupBody) => {
+            "Write this secret down offline right now. It is shown only once and is required to unlock your vault."
+        }
+        (Language::Es, TextKey::TotpBackupBody) => {
+            "Anota este secreto sin conexión ahora mismo. Solo se muestra una vez y es necesario para desbloquear tu bóveda."
+        }
+        (Language::Zh, TextKey::TotpBackupBody) => {
+            "请立即离线记录此密钥。该密钥仅显示一次，解锁保险库时必须使用。"
+        }
+
+        (Language::En, TextKey::TotpBackupConfirmButton) => "I saved this secret offline",
+        (Language::Es, TextKey::TotpBackupConfirmButton) => "Guardé este secreto sin conexión",
+        (Language::Zh, TextKey::TotpBackupConfirmButton) => "我已离线保存此密钥",
+
+        (Language::En, TextKey::AddPeerButton) => "Add Peer",
+        (Language::Es, TextKey::AddPeerButton) => "Añadir par",
+        (Language::Zh, TextKey::AddPeerButton) => "添加联系人",
+
+        (Language::En, TextKey::AddPeerHeading) => "Add peer from invite",
+        (Language::Es, TextKey::AddPeerHeading) => "Añadir par desde invitación",
+        (Language::Zh, TextKey::AddPeerHeading) => "通过邀请链接添加联系人",
+
+        (Language::En, TextKey::InviteUriPlaceholder) => "oort://invite/v1/...",
+        (Language::Es, TextKey::InviteUriPlaceholder) => "oort://invite/v1/...",
+        (Language::Zh, TextKey::InviteUriPlaceholder) => "oort://invite/v1/...",
+
+        (Language::En, TextKey::NicknamePlaceholder) => "Nickname (optional)",
+        (Language::Es, TextKey::NicknamePlaceholder) => "Apodo (opcional)",
+        (Language::Zh, TextKey::NicknamePlaceholder) => "昵称（可选）",
+
+        (Language::En, TextKey::AddPeerConfirmButton) => "Save Peer",
+        (Language::Es, TextKey::AddPeerConfirmButton) => "Guardar par",
+        (Language::Zh, TextKey::AddPeerConfirmButton) => "保存联系人",
+
+        (Language::En, TextKey::MyInviteButton) => "My Invite",
+        (Language::Es, TextKey::MyInviteButton) => "Mi invitación",
+        (Language::Zh, TextKey::MyInviteButton) => "我的邀请",
+
+        (Language::En, TextKey::MyInviteHeading) => "Create signed invite",
+        (Language::Es, TextKey::MyInviteHeading) => "Crear invitación firmada",
+        (Language::Zh, TextKey::MyInviteHeading) => "生成签名邀请链接",
+
+        (Language::En, TextKey::LocalDestinationPlaceholder) => "youraddress.b32.i2p",
+        (Language::Es, TextKey::LocalDestinationPlaceholder) => "tudireccion.b32.i2p",
+        (Language::Zh, TextKey::LocalDestinationPlaceholder) => "youraddress.b32.i2p",
+
+        (Language::En, TextKey::GenerateInviteButton) => "Generate Invite",
+        (Language::Es, TextKey::GenerateInviteButton) => "Generar invitación",
+        (Language::Zh, TextKey::GenerateInviteButton) => "生成邀请",
+
+        (Language::En, TextKey::UnverifiedBadge) => "Unverified",
+        (Language::Es, TextKey::UnverifiedBadge) => "Sin verificar",
+        (Language::Zh, TextKey::UnverifiedBadge) => "未验证",
+
+        (Language::En, TextKey::MarkVerifiedButton) => "Mark Verified",
+        (Language::Es, TextKey::MarkVerifiedButton) => "Marcar verificado",
+        (Language::Zh, TextKey::MarkVerifiedButton) => "标记为已验证",
+
+        (Language::En, TextKey::MarkUnverifiedButton) => "Remove Verification",
+        (Language::Es, TextKey::MarkUnverifiedButton) => "Quitar verificación",
+        (Language::Zh, TextKey::MarkUnverifiedButton) => "取消验证",
+
+        (Language::En, TextKey::EmptyPeersHint) => {
+            "No peers saved yet. Use Add Peer to paste an invite link."
+        }
+        (Language::Es, TextKey::EmptyPeersHint) => {
+            "Aún no hay pares. Usa Añadir par para pegar una invitación."
+        }
+        (Language::Zh, TextKey::EmptyPeersHint) => "暂无联系人。点击“添加联系人”粘贴邀请链接。",
+
+        (Language::En, TextKey::EmptyChatHint) => {
+            "Select or add a peer to start a private conversation."
+        }
+        (Language::Es, TextKey::EmptyChatHint) => {
+            "Selecciona o añade un par para iniciar un chat privado."
+        }
+        (Language::Zh, TextKey::EmptyChatHint) => "选择或添加联系人以开始私密对话。",
     }
 }
 
@@ -384,6 +528,32 @@ mod tests {
             TextKey::TamperWipedBanner,
             TextKey::VerificationCodeLabel,
             TextKey::SafetyNumberLabel,
+            TextKey::VaultCreateTitle,
+            TextKey::VaultUnlockTitle,
+            TextKey::PassphraseLabel,
+            TextKey::ConfirmPassphraseLabel,
+            TextKey::EnableTotpLabel,
+            TextKey::TotpCodeLabel,
+            TextKey::CreateVaultButton,
+            TextKey::UnlockVaultButton,
+            TextKey::LockVaultButton,
+            TextKey::TotpBackupTitle,
+            TextKey::TotpBackupBody,
+            TextKey::TotpBackupConfirmButton,
+            TextKey::AddPeerButton,
+            TextKey::AddPeerHeading,
+            TextKey::InviteUriPlaceholder,
+            TextKey::NicknamePlaceholder,
+            TextKey::AddPeerConfirmButton,
+            TextKey::MyInviteButton,
+            TextKey::MyInviteHeading,
+            TextKey::LocalDestinationPlaceholder,
+            TextKey::GenerateInviteButton,
+            TextKey::UnverifiedBadge,
+            TextKey::MarkVerifiedButton,
+            TextKey::MarkUnverifiedButton,
+            TextKey::EmptyPeersHint,
+            TextKey::EmptyChatHint,
         ];
 
         for lang in Language::ALL {

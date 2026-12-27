@@ -1,9 +1,11 @@
 #![allow(dead_code)]
 
 use crate::bus::{Bus2Message, Bus3Message, Bus4Message, Bus5Message, TransportEvent};
-use crate::db::{DeliveryStatus, MessageRecord, OutboxRecord};
+use crate::db::{
+    DeliveryStatus, MessageRecord, OutboxDestinationPayload, OutboxRecord, fallback_outbox_tag,
+};
 use crate::transport::{OpaquePacket, TransportError, resolve_route};
-use crate::vault::VaultEnclave;
+use crate::vault::{PeerIdentity, VaultEnclave};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -12,6 +14,7 @@ use tokio::sync::mpsc;
 
 const INVITE_PREFIX: &str = "oort://invite/v1/";
 const INVITE_SIGN_CONTEXT: &[u8] = b"oort.sync.invite.v1";
+const MEMBER_KEY_BIND_CONTEXT: &[u8] = b"oort.sync.keybind.v1";
 const MEMBER_ADD_SIGN_CONTEXT: &[u8] = b"oort.sync.memberadd.v1";
 const SYNC_MAGIC: [u8; 4] = *b"OSYN";
 const SYNC_PAD_MAGIC: [u8; 4] = *b"OPAD";
@@ -64,67 +67,82 @@ pub const EMOJI_FINGERPRINT_LEN: usize = 16;
 /// Number of 5-digit groups in a numeric safety number (12 × 5 = 60 digits, ~199 bits).
 pub const SAFETY_NUMBER_GROUPS: usize = 12;
 
-const EMOJI_FINGERPRINT_CONTEXT: &str = "oort.sync.fingerprint.emoji.v2";
-const PAIRWISE_EMOJI_CONTEXT: &str = "oort.sync.fingerprint.pairwiseemoji.v2";
-const SAFETY_NUMBER_CONTEXT: &str = "oort.sync.safetynumber.v2";
-const PAIRWISE_SAFETY_CONTEXT: &str = "oort.sync.pairwisesafety.v2";
+const EMOJI_FINGERPRINT_CONTEXT: &str = "oort.sync.fingerprint.emoji.v3";
+const PAIRWISE_EMOJI_CONTEXT: &str = "oort.sync.fingerprint.pairwiseemoji.v3";
+const SAFETY_NUMBER_CONTEXT: &str = "oort.sync.safetynumber.v3";
+const PAIRWISE_SAFETY_CONTEXT: &str = "oort.sync.pairwisesafety.v3";
 
-/// Derives a deterministic 16-emoji (96-bit) verification fingerprint from a Ristretto255
-/// public key using domain-separated BLAKE3 KDF (`64^16 ≈ 7.9 × 10^28` combinations).
-pub fn emoji_fingerprint(signing_public: &[u8; 32]) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
-    let digest = blake3::derive_key(EMOJI_FINGERPRINT_CONTEXT, signing_public);
-    map_digest_to_emojis(&digest)
+/// Derives a deterministic 16-emoji (96-bit) verification fingerprint bound to both
+/// a peer's Ristretto255 signing key and X25519 encryption key.
+pub fn emoji_fingerprint(
+    signing_public: &[u8; 32],
+    x25519_public: &[u8; 32],
+) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
+    let mut hasher = blake3::Hasher::new_derive_key(EMOJI_FINGERPRINT_CONTEXT);
+    hasher.update(signing_public);
+    hasher.update(x25519_public);
+    map_digest_to_emojis(hasher.finalize().as_bytes())
 }
 
-/// Derives a symmetric 16-emoji (96-bit) verification fingerprint shared by two peers.
-/// Order-independent: `pairwise_emoji_fingerprint(a, b) == pairwise_emoji_fingerprint(b, a)`.
+/// Derives a symmetric 16-emoji (96-bit) verification fingerprint shared by two peers,
+/// binding both signing and X25519 public keys. Order-independent.
 pub fn pairwise_emoji_fingerprint(
-    first_signing: &[u8; 32],
-    second_signing: &[u8; 32],
+    first: &PeerIdentity,
+    second: &PeerIdentity,
 ) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
-    let (lo, hi) = sorted_key_pair(first_signing, second_signing);
+    let (lo, hi) = sorted_identity_pair(first, second);
     let mut hasher = blake3::Hasher::new_derive_key(PAIRWISE_EMOJI_CONTEXT);
-    hasher.update(lo);
-    hasher.update(hi);
+    hasher.update(&lo.signing_public);
+    hasher.update(&lo.x25519_public);
+    hasher.update(&hi.signing_public);
+    hasher.update(&hi.x25519_public);
     map_digest_to_emojis(hasher.finalize().as_bytes())
 }
 
 /// Formats a 16-emoji BLAKE3 verification fingerprint as 4 readable groups of 4 emojis.
-pub fn emoji_fingerprint_string(signing_public: &[u8; 32]) -> String {
-    format_emoji_groups(&emoji_fingerprint(signing_public))
+pub fn emoji_fingerprint_string(signing_public: &[u8; 32], x25519_public: &[u8; 32]) -> String {
+    format_emoji_groups(&emoji_fingerprint(signing_public, x25519_public))
 }
 
 /// Formats a symmetric pairwise 16-emoji verification fingerprint as 4 groups of 4 emojis.
-pub fn pairwise_emoji_fingerprint_string(
-    first_signing: &[u8; 32],
-    second_signing: &[u8; 32],
-) -> String {
-    format_emoji_groups(&pairwise_emoji_fingerprint(first_signing, second_signing))
+pub fn pairwise_emoji_fingerprint_string(first: &PeerIdentity, second: &PeerIdentity) -> String {
+    format_emoji_groups(&pairwise_emoji_fingerprint(first, second))
 }
 
-/// Derives a 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number for a single key.
-pub fn safety_number(signing_public: &[u8; 32]) -> String {
+/// Derives a 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number bound to
+/// both the signing key and X25519 encryption key.
+pub fn safety_number(signing_public: &[u8; 32], x25519_public: &[u8; 32]) -> String {
     let mut hasher = blake3::Hasher::new_derive_key(SAFETY_NUMBER_CONTEXT);
     hasher.update(signing_public);
+    hasher.update(x25519_public);
     let mut raw = [0u8; SAFETY_NUMBER_GROUPS * 8];
     hasher.finalize_xof().fill(&mut raw);
     format_safety_number_groups(&raw)
 }
 
 /// Derives a symmetric 60-digit (12 groups of 5 digits, ~199 bits) BLAKE3 safety number
-/// shared by two peers. Order-independent: `(a, b)` and `(b, a)` produce identical codes.
-pub fn pairwise_safety_number(first_signing: &[u8; 32], second_signing: &[u8; 32]) -> String {
-    let (lo, hi) = sorted_key_pair(first_signing, second_signing);
+/// shared by two peers, binding both signing and X25519 public keys. Order-independent.
+pub fn pairwise_safety_number(first: &PeerIdentity, second: &PeerIdentity) -> String {
+    let (lo, hi) = sorted_identity_pair(first, second);
     let mut hasher = blake3::Hasher::new_derive_key(PAIRWISE_SAFETY_CONTEXT);
-    hasher.update(lo);
-    hasher.update(hi);
+    hasher.update(&lo.signing_public);
+    hasher.update(&lo.x25519_public);
+    hasher.update(&hi.signing_public);
+    hasher.update(&hi.x25519_public);
     let mut raw = [0u8; SAFETY_NUMBER_GROUPS * 8];
     hasher.finalize_xof().fill(&mut raw);
     format_safety_number_groups(&raw)
 }
 
-fn sorted_key_pair<'a>(a: &'a [u8; 32], b: &'a [u8; 32]) -> (&'a [u8; 32], &'a [u8; 32]) {
-    if a <= b { (a, b) } else { (b, a) }
+fn sorted_identity_pair<'a>(
+    a: &'a PeerIdentity,
+    b: &'a PeerIdentity,
+) -> (&'a PeerIdentity, &'a PeerIdentity) {
+    if (a.signing_public, a.x25519_public) <= (b.signing_public, b.x25519_public) {
+        (a, b)
+    } else {
+        (b, a)
+    }
 }
 
 fn map_digest_to_emojis(digest: &[u8; 32]) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
@@ -245,11 +263,11 @@ impl FriendInvite {
     }
 
     pub fn emoji_fingerprint(&self) -> [&'static str; EMOJI_FINGERPRINT_LEN] {
-        emoji_fingerprint(&self.signing_public)
+        emoji_fingerprint(&self.signing_public, &self.x25519_public)
     }
 
     pub fn safety_number(&self) -> String {
-        safety_number(&self.signing_public)
+        safety_number(&self.signing_public, &self.x25519_public)
     }
 
     /// Canonical byte transcript covered by `self.signature`.
@@ -387,11 +405,28 @@ pub struct PeerEndpoint {
     pub route_override: Option<String>,
 }
 
+/// Canonical transcript signed by the **new member** proving they own both the
+/// Ristretto255 signing key and the X25519 encryption key bound to `destination`.
+pub fn member_key_binding_transcript(
+    destination: &str,
+    signing_public: &[u8; 32],
+    x25519_public: &[u8; 32],
+) -> Vec<u8> {
+    let dest = destination.trim().as_bytes();
+    let mut out = Vec::with_capacity(MEMBER_KEY_BIND_CONTEXT.len() + 4 + dest.len() + 64);
+    out.extend_from_slice(MEMBER_KEY_BIND_CONTEXT);
+    append_len_prefixed(&mut out, dest);
+    out.extend_from_slice(signing_public);
+    out.extend_from_slice(x25519_public);
+    out
+}
+
 /// Canonical domain-separated transcript signed by an existing group member (via Bus 1)
-/// to authorize adding `new_member` to `conversation_id`.
+/// to authorize adding `new_member` (and their self-signed key binding) to `conversation_id`.
 pub fn member_addition_signing_transcript(
     conversation_id: &str,
     new_member: &PeerEndpoint,
+    member_binding_sig: &[u8; 64],
     added_by_signing: &[u8; 32],
     added_at: i64,
 ) -> Vec<u8> {
@@ -405,7 +440,7 @@ pub fn member_addition_signing_transcript(
         .as_bytes();
 
     let mut out = Vec::with_capacity(
-        MEMBER_ADD_SIGN_CONTEXT.len() + conv.len() + dest.len() + route.len() + 128,
+        MEMBER_ADD_SIGN_CONTEXT.len() + conv.len() + dest.len() + route.len() + 192,
     );
     out.extend_from_slice(MEMBER_ADD_SIGN_CONTEXT);
     append_len_prefixed(&mut out, conv);
@@ -413,19 +448,24 @@ pub fn member_addition_signing_transcript(
     out.extend_from_slice(&new_member.signing_public);
     out.extend_from_slice(&new_member.x25519_public);
     append_len_prefixed(&mut out, route);
+    out.extend_from_slice(member_binding_sig);
     out.extend_from_slice(added_by_signing);
     out.extend_from_slice(&added_at.to_be_bytes());
     out
 }
 
 /// Cryptographically signed group member-addition certificate (Decision 3).
-/// Any existing verified member of `conversation_id` can invite a new member,
-/// provided `signature_hi || signature_lo` verifies under `added_by_signing`.
-/// (Split into two 32-byte halves so standard `serde` derive works without extra crates.)
+/// Requires BOTH:
+/// 1. `member_sig_hi || member_sig_lo`: self-signature by `new_member.signing_public`
+///    binding their own `destination`, `signing_public`, and `x25519_public` so no
+///    existing member can swap their encryption key.
+/// 2. `signature_hi || signature_lo`: signature by `added_by_signing` (an existing member).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedMemberAddition {
     pub conversation_id: String,
     pub new_member: PeerEndpoint,
+    pub member_sig_hi: [u8; 32],
+    pub member_sig_lo: [u8; 32],
     pub added_by_signing: [u8; 32],
     pub added_at: i64,
     pub signature_hi: [u8; 32],
@@ -436,10 +476,16 @@ impl SignedMemberAddition {
     pub fn from_signature(
         conversation_id: String,
         new_member: PeerEndpoint,
+        member_binding_sig: [u8; 64],
         added_by_signing: [u8; 32],
         added_at: i64,
         signature: [u8; 64],
     ) -> Self {
+        let mut member_sig_hi = [0u8; 32];
+        let mut member_sig_lo = [0u8; 32];
+        member_sig_hi.copy_from_slice(&member_binding_sig[0..32]);
+        member_sig_lo.copy_from_slice(&member_binding_sig[32..64]);
+
         let mut signature_hi = [0u8; 32];
         let mut signature_lo = [0u8; 32];
         signature_hi.copy_from_slice(&signature[0..32]);
@@ -447,11 +493,20 @@ impl SignedMemberAddition {
         Self {
             conversation_id,
             new_member,
+            member_sig_hi,
+            member_sig_lo,
             added_by_signing,
             added_at,
             signature_hi,
             signature_lo,
         }
+    }
+
+    pub fn member_binding_signature_bytes(&self) -> [u8; 64] {
+        let mut sig = [0u8; 64];
+        sig[0..32].copy_from_slice(&self.member_sig_hi);
+        sig[32..64].copy_from_slice(&self.member_sig_lo);
+        sig
     }
 
     pub fn signature_bytes(&self) -> [u8; 64] {
@@ -470,9 +525,24 @@ impl SignedMemberAddition {
         )
         .map_err(SyncError::InvalidDestination)?;
 
+        let member_sig = self.member_binding_signature_bytes();
+        let bind_transcript = member_key_binding_transcript(
+            &self.new_member.destination,
+            &self.new_member.signing_public,
+            &self.new_member.x25519_public,
+        );
+        if !VaultEnclave::verify(
+            &self.new_member.signing_public,
+            &bind_transcript,
+            &member_sig,
+        ) {
+            return Err(SyncError::InvalidMemberKeyBinding);
+        }
+
         let transcript = member_addition_signing_transcript(
             &self.conversation_id,
             &self.new_member,
+            &member_sig,
             &self.added_by_signing,
             self.added_at,
         );
@@ -486,10 +556,12 @@ impl SignedMemberAddition {
 
     /// Computes a deterministic 32-byte BLAKE3 event ID for deduplicating gossip relays.
     pub fn certificate_id(&self) -> [u8; 32] {
-        let mut hasher = blake3::Hasher::new_derive_key("oort.sync.membercert.v1");
+        let member_sig = self.member_binding_signature_bytes();
+        let mut hasher = blake3::Hasher::new_derive_key("oort.sync.membercert.v2");
         let transcript = member_addition_signing_transcript(
             &self.conversation_id,
             &self.new_member,
+            &member_sig,
             &self.added_by_signing,
             self.added_at,
         );
@@ -747,6 +819,8 @@ pub enum SyncError {
     InvalidHexKey,
     InvalidInviteSignature,
     InvalidMemberSignature,
+    InvalidMemberKeyBinding,
+    ConflictingMemberKey,
     UnauthorizedMemberAdder,
     InvalidDestination(TransportError),
     MalformedWirePacket(&'static str),
@@ -774,6 +848,18 @@ impl fmt::Display for SyncError {
                 write!(
                     f,
                     "group member-addition Ristretto255-BLAKE3 signature verification failed"
+                )
+            }
+            Self::InvalidMemberKeyBinding => {
+                write!(
+                    f,
+                    "new group member did not sign their own encryption key binding"
+                )
+            }
+            Self::ConflictingMemberKey => {
+                write!(
+                    f,
+                    "group member addition conflicts with an already-registered member key"
                 )
             }
             Self::UnauthorizedMemberAdder => {
@@ -807,6 +893,20 @@ struct PeerRetryState {
     wire_bytes: Vec<u8>,
     attempts: u32,
     next_retry_at: Option<i64>,
+}
+
+/// Decrypted outbox entry returned by Vault IPC so Bus 4 can resume pending deliveries
+/// without storing plaintext peer addresses inside SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOutboxEntry {
+    pub msg_id: [u8; 32],
+    pub conversation_id: String,
+    pub destination: String,
+    pub route_override: Option<String>,
+    pub packet_blob: Vec<u8>,
+    pub status: DeliveryStatus,
+    pub attempts: u32,
+    pub updated_at: i64,
 }
 
 struct PendingFanout {
@@ -921,17 +1021,22 @@ impl SyncEngine {
         self.cached_messages.insert(record.msg_id, record);
     }
 
-    /// Restores pending per-peer outbox entries from Bus 2 (`list_pending_outbox`) on startup
-    /// so partially delivered group messages resume cleanly without duplicate resends to peers
-    /// that already ACKed before restart.
-    pub fn restore_pending_outbox(&mut self, entries: impl IntoIterator<Item = OutboxRecord>) {
+    /// Decrypted outbox entry returned from the Vault process so Bus 4 can resume
+    /// pending deliveries without storing plaintext destinations in SQLite.
+    /// Restores pending per-peer outbox entries so partially delivered group messages
+    /// resume cleanly without duplicate resends to peers that already ACKed before restart.
+    pub fn restore_pending_outbox(
+        &mut self,
+        entries: impl IntoIterator<Item = PendingOutboxEntry>,
+    ) {
         for entry in entries {
             if entry.status == DeliveryStatus::Delivered {
                 continue;
             }
-            let route_override = self
-                .authorized_peer_route(&entry.conversation_id, &entry.destination)
-                .flatten();
+            let route_override = entry.route_override.or_else(|| {
+                self.authorized_peer_route(&entry.conversation_id, &entry.destination)
+                    .flatten()
+            });
             let fanout = self
                 .pending_fanout
                 .entry(entry.msg_id)
@@ -1021,10 +1126,18 @@ impl SyncEngine {
         }
 
         for peer in peers {
+            let dest_payload = OutboxDestinationPayload {
+                destination: peer.destination.clone(),
+                route_override: peer.route_override.clone(),
+            }
+            .encode()
+            .unwrap_or_default();
             let outbox = OutboxRecord {
                 msg_id,
                 conversation_id: envelope.conversation_id.clone(),
-                destination: peer.destination.clone(),
+                destination_tag: fallback_outbox_tag(&peer.destination),
+                dest_nonce: [0u8; 12],
+                dest_ciphertext: dest_payload,
                 nonce: envelope.nonce,
                 packet_blob: wire_bytes.clone(),
                 status: DeliveryStatus::Saved,
@@ -1048,7 +1161,7 @@ impl SyncEngine {
 
     /// Broadcasts fixed-size padded BLAKE3 digest summaries (`FIXED_DIGEST_SUMMARY_WIRE_LEN`)
     /// for `target_conversation` (or all active conversations when `None`) so offline peers
-    /// catch up without leaking message counts (Decision 4).
+    /// catch up even past 512 messages without leaking message counts (Decision 4).
     pub async fn broadcast_digest_sync(
         &mut self,
         target_conversation: Option<&str>,
@@ -1064,29 +1177,37 @@ impl SyncEngine {
             if peers.is_empty() {
                 continue;
             }
-            let digests: Vec<[u8; 32]> = self
+            let all_digests: Vec<[u8; 32]> = self
                 .known_digests
                 .get(&conv_id)
-                .map(|s| s.iter().take(MAX_GOSSIP_DIGESTS).copied().collect())
+                .map(|s| s.iter().copied().collect())
                 .unwrap_or_default();
 
-            let payload = SyncWirePacket::DigestSummary {
-                conversation_id: conv_id,
-                digests,
-            }
-            .encode()?;
-            debug_assert_eq!(payload.len(), FIXED_WIRE_PACKET_LEN);
-            let control_id = *blake3::hash(&payload).as_bytes();
+            let pages: Vec<&[[u8; 32]]> = if all_digests.is_empty() {
+                vec![&[]]
+            } else {
+                all_digests.chunks(MAX_GOSSIP_DIGESTS).collect()
+            };
 
-            for peer in peers {
-                self.send_bus3(Bus3Message::QueueOutbound(OpaquePacket {
-                    msg_id: control_id,
-                    destination: peer.destination,
-                    route_override: peer.route_override,
-                    ciphertext_frame: payload.clone(),
-                }))
-                .await?;
-                sent += 1;
+            for page in pages {
+                let payload = SyncWirePacket::DigestSummary {
+                    conversation_id: conv_id.clone(),
+                    digests: page.to_vec(),
+                }
+                .encode()?;
+                debug_assert_eq!(payload.len(), FIXED_WIRE_PACKET_LEN);
+                let control_id = *blake3::hash(&payload).as_bytes();
+
+                for peer in &peers {
+                    self.send_bus3(Bus3Message::QueueOutbound(OpaquePacket {
+                        msg_id: control_id,
+                        destination: peer.destination.clone(),
+                        route_override: peer.route_override.clone(),
+                        ciphertext_frame: payload.clone(),
+                    }))
+                    .await?;
+                    sent += 1;
+                }
             }
         }
         Ok(sent)
@@ -1383,12 +1504,13 @@ impl SyncEngine {
                 let (missing_locally, mut missing_on_peer) =
                     reconcile_digests(&local_vec, &digests);
 
-                // A full 512-entry summary covers only the peer's lowest-sorted digests;
-                // digests above its highest entry are outside the window, not missing.
+                // A full 512-entry summary covers one paginated slice of the peer's sorted
+                // digests; entries outside `[min..=max]` belong to other pages, not missing.
                 if digests.len() >= MAX_GOSSIP_DIGESTS
-                    && let Some(upper) = digests.iter().max().copied()
+                    && let (Some(lower), Some(upper)) =
+                        (digests.iter().min().copied(), digests.iter().max().copied())
                 {
-                    missing_on_peer.retain(|d| *d <= upper);
+                    missing_on_peer.retain(|d| *d >= lower && *d <= upper);
                 }
                 missing_on_peer.truncate(MAX_GOSSIP_DIGESTS);
 
@@ -1487,10 +1609,23 @@ impl SyncEngine {
             return Ok(());
         }
 
-        self.conversations
+        let conv_peers = self
+            .conversations
             .entry(cert.conversation_id.clone())
-            .or_default()
-            .insert(cert.new_member.destination.clone(), cert.new_member.clone());
+            .or_default();
+        for existing in conv_peers.values() {
+            let same_dest = existing.destination == cert.new_member.destination;
+            let same_sig = existing.signing_public == cert.new_member.signing_public;
+            if (same_dest || same_sig)
+                && (existing.destination != cert.new_member.destination
+                    || existing.signing_public != cert.new_member.signing_public
+                    || existing.x25519_public != cert.new_member.x25519_public)
+            {
+                return Err(SyncError::ConflictingMemberKey);
+            }
+        }
+
+        conv_peers.insert(cert.new_member.destination.clone(), cert.new_member.clone());
         Ok(())
     }
 
@@ -1798,7 +1933,7 @@ fn encode_member_addition(cert: &SignedMemberAddition) -> Result<Vec<u8>, SyncEr
         ));
     }
 
-    let mut out = Vec::with_capacity(7 + conv.len() + 2 + dest.len() + 2 + route.len() + 168);
+    let mut out = Vec::with_capacity(7 + conv.len() + 2 + dest.len() + 2 + route.len() + 232);
     out.extend_from_slice(&SYNC_MAGIC);
     out.push(PACKET_SIGNED_MEMBER_ADD);
     out.extend_from_slice(&(conv.len() as u16).to_be_bytes());
@@ -1809,6 +1944,8 @@ fn encode_member_addition(cert: &SignedMemberAddition) -> Result<Vec<u8>, SyncEr
     out.extend_from_slice(&cert.new_member.x25519_public);
     out.extend_from_slice(&(route.len() as u16).to_be_bytes());
     out.extend_from_slice(route);
+    out.extend_from_slice(&cert.member_sig_hi);
+    out.extend_from_slice(&cert.member_sig_lo);
     out.extend_from_slice(&cert.added_by_signing);
     out.extend_from_slice(&cert.added_at.to_be_bytes());
     out.extend_from_slice(&cert.signature_hi);
@@ -1841,7 +1978,7 @@ fn decode_member_addition_tail(
 
     let route_len = u16::from_be_bytes([tail[pos], tail[pos + 1]]) as usize;
     pos += 2;
-    if tail.len() != pos + route_len + 32 + 8 + 64 {
+    if tail.len() != pos + route_len + 64 + 32 + 8 + 64 {
         return Err(SyncError::MalformedWirePacket(
             "member addition length mismatch",
         ));
@@ -1855,6 +1992,10 @@ fn decode_member_addition_tail(
     };
     pos += route_len;
 
+    let member_sig_hi: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
+    pos += 32;
+    let member_sig_lo: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
+    pos += 32;
     let added_by_signing: [u8; 32] = tail[pos..pos + 32].try_into().unwrap();
     pos += 32;
     let added_at = i64::from_be_bytes(tail[pos..pos + 8].try_into().unwrap());
@@ -1871,6 +2012,8 @@ fn decode_member_addition_tail(
             x25519_public,
             route_override,
         },
+        member_sig_hi,
+        member_sig_lo,
         added_by_signing,
         added_at,
         signature_hi,
@@ -2079,11 +2222,23 @@ mod tests {
         .encode()
         .expect("encode fetch");
         let (sk, peer) = test_identity(0x55, "peer.b32.i2p");
-        let transcript =
-            member_addition_signing_transcript("grp", &peer, &peer.signing_public, 1_700_000_010);
+        let bind_tx = member_key_binding_transcript(
+            &peer.destination,
+            &peer.signing_public,
+            &peer.x25519_public,
+        );
+        let member_bind_sig = test_schnorr_sign(&sk, &bind_tx);
+        let transcript = member_addition_signing_transcript(
+            "grp",
+            &peer,
+            &member_bind_sig,
+            &peer.signing_public,
+            1_700_000_010,
+        );
         let member_pkt = SyncWirePacket::MemberAdded(SignedMemberAddition::from_signature(
             "grp".to_owned(),
             peer.clone(),
+            member_bind_sig,
             peer.signing_public,
             1_700_000_010,
             test_schnorr_sign(&sk, &transcript),
@@ -2141,21 +2296,30 @@ mod tests {
 
         let group_id = generate_random_group_id().expect("random group id");
         let (ada_sk, ada_peer) = test_identity(0x21, "ada.b32.i2p");
-        let (_soren_sk, soren_peer) = test_identity(0x31, "soren.b32.i2p");
+        let (soren_sk, soren_peer) = test_identity(0x31, "soren.b32.i2p");
         let (mallory_sk, mallory_peer) = test_identity(0x41, "mallory.b32.i2p");
 
         engine.set_conversation_peers(&group_id, vec![ada_peer.clone()]);
+
+        let soren_bind_tx = member_key_binding_transcript(
+            &soren_peer.destination,
+            &soren_peer.signing_public,
+            &soren_peer.x25519_public,
+        );
+        let soren_bind_sig = test_schnorr_sign(&soren_sk, &soren_bind_tx);
 
         // Outsider tries to sign a member addition -> rejected.
         let bad_transcript = member_addition_signing_transcript(
             &group_id,
             &soren_peer,
+            &soren_bind_sig,
             &mallory_peer.signing_public,
             1_700_000_010,
         );
         let bad_cert = SignedMemberAddition::from_signature(
             group_id.clone(),
             soren_peer.clone(),
+            soren_bind_sig,
             mallory_peer.signing_public,
             1_700_000_010,
             test_schnorr_sign(&mallory_sk, &bad_transcript),
@@ -2169,12 +2333,14 @@ mod tests {
         let good_transcript = member_addition_signing_transcript(
             &group_id,
             &soren_peer,
+            &soren_bind_sig,
             &ada_peer.signing_public,
             1_700_000_010,
         );
         let good_cert = SignedMemberAddition::from_signature(
             group_id.clone(),
             soren_peer.clone(),
+            soren_bind_sig,
             ada_peer.signing_public,
             1_700_000_010,
             test_schnorr_sign(&ada_sk, &good_transcript),
@@ -2624,9 +2790,18 @@ mod tests {
 
     #[test]
     fn pairwise_emoji_and_safety_number_are_symmetric_and_distinct() {
-        let a = [0x11u8; 32];
-        let b = [0x22u8; 32];
-        let c = [0x33u8; 32];
+        let a = PeerIdentity {
+            signing_public: [0x11u8; 32],
+            x25519_public: [0xA1u8; 32],
+        };
+        let b = PeerIdentity {
+            signing_public: [0x22u8; 32],
+            x25519_public: [0xB2u8; 32],
+        };
+        let c = PeerIdentity {
+            signing_public: [0x33u8; 32],
+            x25519_public: [0xC3u8; 32],
+        };
 
         assert_eq!(
             pairwise_emoji_fingerprint(&a, &b),
@@ -2655,5 +2830,110 @@ mod tests {
                 .count(),
             60
         );
+    }
+
+    #[tokio::test]
+    async fn swapped_x25519_key_changes_verification_codes_and_fails_group_add() {
+        let (ada_sk, ada_peer) = test_identity(0x21, "ada.b32.i2p");
+        let (soren_sk, soren_peer) = test_identity(0x31, "soren.b32.i2p");
+
+        let real_id = PeerIdentity {
+            signing_public: soren_peer.signing_public,
+            x25519_public: soren_peer.x25519_public,
+        };
+        let swapped_id = PeerIdentity {
+            signing_public: soren_peer.signing_public,
+            x25519_public: [0xEEu8; 32],
+        };
+        assert_ne!(
+            emoji_fingerprint(&real_id.signing_public, &real_id.x25519_public),
+            emoji_fingerprint(&swapped_id.signing_public, &swapped_id.x25519_public)
+        );
+        assert_ne!(
+            safety_number(&real_id.signing_public, &real_id.x25519_public),
+            safety_number(&swapped_id.signing_public, &swapped_id.x25519_public)
+        );
+
+        let (bus2_tx, _bus2_rx) = mpsc::channel(16);
+        let (bus3_tx, _bus3_rx) = mpsc::channel(16);
+        let mut engine = SyncEngine::new(bus2_tx, bus3_tx);
+        engine.set_clock_secs(1_700_000_000);
+        engine.set_conversation_peers("grp-sec", vec![ada_peer.clone()]);
+
+        let genuine_bind = test_schnorr_sign(
+            &soren_sk,
+            &member_key_binding_transcript(
+                &soren_peer.destination,
+                &soren_peer.signing_public,
+                &soren_peer.x25519_public,
+            ),
+        );
+        let mut forged_peer = soren_peer.clone();
+        forged_peer.x25519_public = [0xEEu8; 32];
+        let ada_sig = test_schnorr_sign(
+            &ada_sk,
+            &member_addition_signing_transcript(
+                "grp-sec",
+                &forged_peer,
+                &genuine_bind,
+                &ada_peer.signing_public,
+                1_700_000_010,
+            ),
+        );
+        let forged_cert = SignedMemberAddition::from_signature(
+            "grp-sec".to_owned(),
+            forged_peer,
+            genuine_bind,
+            ada_peer.signing_public,
+            1_700_000_010,
+            ada_sig,
+        );
+        assert_eq!(
+            engine.apply_and_gossip_member_addition(forged_cert).await,
+            Err(SyncError::InvalidMemberKeyBinding)
+        );
+    }
+
+    #[tokio::test]
+    async fn digest_sync_paginates_past_512_messages_without_dropping_any() {
+        let (bus2_tx, _bus2_rx) = mpsc::channel(16);
+        let (bus3_tx, mut bus3_rx) = mpsc::channel(16);
+        let mut engine = SyncEngine::new(bus2_tx, bus3_tx);
+        let (_ada_sk, ada_peer) = test_identity(0x21, "ada.b32.i2p");
+        engine.set_conversation_peers("big-grp", vec![ada_peer]);
+
+        for i in 0..550u32 {
+            let msg_id = *blake3::hash(&i.to_be_bytes()).as_bytes();
+            engine.seed_known_message(MessageRecord {
+                msg_id,
+                conversation_id: "big-grp".to_owned(),
+                nonce: [i as u8; 12],
+                ciphertext: vec![0x42],
+                timestamp: 1_700_000_000 + i64::from(i),
+                status: DeliveryStatus::Delivered,
+            });
+        }
+
+        let sent = engine
+            .broadcast_digest_sync(Some("big-grp"))
+            .await
+            .expect("broadcast paginated");
+        assert_eq!(sent, 2);
+
+        let mut total_digests = 0usize;
+        for _ in 0..2 {
+            match bus3_rx.try_recv().expect("queued page") {
+                Bus3Message::QueueOutbound(pkt) => {
+                    match SyncWirePacket::decode(&pkt.ciphertext_frame).expect("decode page") {
+                        SyncWirePacket::DigestSummary { digests, .. } => {
+                            total_digests += digests.len();
+                        }
+                        other => panic!("expected DigestSummary, got {other:?}"),
+                    }
+                }
+                other => panic!("expected QueueOutbound, got {other:?}"),
+            }
+        }
+        assert_eq!(total_digests, 550);
     }
 }

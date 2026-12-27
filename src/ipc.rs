@@ -1,29 +1,36 @@
 #![allow(dead_code)]
 
-use crate::bus::{Bus4Message, Bus5Message, TransportEvent};
-use crate::config::Config;
-use crate::db::{DeliveryStatus, LocalStore, MessageRecord};
+use crate::bus::{Bus2Message, Bus4Message, Bus5Message};
+use crate::config::{Config, TransportConfig};
+use crate::db::{
+    ContactPayload, ContactRecord, DeliveryStatus, LocalStore, MessageRecord,
+    OutboxDestinationPayload, OutboxRecord, RatchetRecord, fallback_outbox_tag,
+};
 use crate::fastops::securezero;
 use crate::guard::{GuardSupervisor, TamperDecision};
 use crate::qubes::{self, QubesRpcPipe};
 use crate::sync::{
-    FriendInvite, PeerEndpoint, SignedMemberAddition, SyncEngine, invite_signing_transcript,
-    member_addition_signing_transcript, validate_conversation_id,
+    FriendInvite, PeerEndpoint, PendingOutboxEntry, SignedMemberAddition, SyncEngine,
+    SyncWirePacket, compute_message_id, invite_signing_transcript,
+    member_addition_signing_transcript, member_key_binding_transcript, validate_conversation_id,
 };
-use crate::transport::{TransportDriver, resolve_route};
-use crate::vault::{PeerIdentity, SealedPeerMessage, TarpitPolicy, VaultEnclave, VaultHeader};
+use crate::transport::{TransportRouter, resolve_route};
+use crate::vault::{
+    PeerIdentity, SealedBox, SealedPeerMessage, TarpitPolicy, VaultEnclave, VaultHeader,
+};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::mpsc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{mpsc, oneshot};
 
 /// Hard upper bound on any framed message sent across OS pipes (64 KiB).
 pub const MAX_IPC_FRAME_BYTES: usize = 65_536;
@@ -230,6 +237,33 @@ pub fn read_frame<R: Read>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
+const MAX_CONTACTS_IPC: usize = 128;
+const MAX_MESSAGES_IPC: usize = 100;
+const MAX_OUTBOX_IPC: usize = 16;
+
+/// Decrypted contact metadata passed strictly between `Vault` and `Screen` over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecryptedContact {
+    pub id: String,
+    pub nickname: String,
+    pub destination: String,
+    pub signing_public: [u8; 32],
+    pub x25519_public: [u8; 32],
+    pub route_override: Option<String>,
+    pub verified: bool,
+    pub created_at: i64,
+}
+
+/// Decrypted history message passed strictly between `Vault` and `Screen` over IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecryptedMessage {
+    pub msg_id: [u8; 32],
+    pub outgoing: bool,
+    pub body: String,
+    pub timestamp: i64,
+    pub status: DeliveryStatus,
+}
+
 /// Strict allowlist of requests accepted by the isolated `Vault` process (Bus 1 + Bus 2).
 /// `Vault` never returns raw secret keys and never signs arbitrary caller-supplied bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +289,7 @@ pub enum VaultRequest {
     SignMemberAddition {
         conversation_id: String,
         new_member: PeerEndpoint,
+        member_binding_sig: [u8; 64],
         added_at: i64,
     },
     RatchetEncrypt {
@@ -294,6 +329,8 @@ pub enum VaultRequest {
     },
     ListMessageDigests {
         conversation_id: String,
+        offset: u32,
+        limit: u32,
     },
     UpdateDeliveryStatus {
         msg_id: [u8; 32],
@@ -303,15 +340,40 @@ pub enum VaultRequest {
         updated_at: i64,
     },
     Shutdown,
+    SignKeyBinding {
+        destination: String,
+    },
+    SaveContact(DecryptedContact),
+    ListContacts,
+    SendDirectMessage {
+        peer_id: String,
+        peer: PeerIdentity,
+        destination: String,
+        route_override: Option<String>,
+        conversation_id: String,
+        timestamp: i64,
+        plaintext: Vec<u8>,
+    },
+    ListMessages {
+        conversation_id: String,
+        peer_id: Option<String>,
+        peer: Option<PeerIdentity>,
+        limit: u32,
+    },
+    ListPendingOutbox,
+    GetAuthorizedPeers,
 }
 
 impl VaultRequest {
     fn is_allowed_for_network(&self) -> bool {
         matches!(
             self,
-            Self::StoreInboundCiphertext { .. }
+            Self::Status
+                | Self::StoreInboundCiphertext { .. }
                 | Self::ListMessageDigests { .. }
                 | Self::UpdateDeliveryStatus { .. }
+                | Self::ListPendingOutbox
+                | Self::GetAuthorizedPeers
                 | Self::Shutdown
         )
     }
@@ -356,11 +418,13 @@ impl VaultRequest {
             Self::SignMemberAddition {
                 conversation_id,
                 new_member,
+                member_binding_sig,
                 added_at,
             } => {
                 w.u8(6);
                 w.str(conversation_id, 128)?;
                 w.peer_endpoint(new_member)?;
+                w.fixed(member_binding_sig);
                 w.i64(*added_at);
             }
             Self::RatchetEncrypt {
@@ -439,9 +503,15 @@ impl VaultRequest {
                 w.bytes(ciphertext, MAX_IPC_FRAME_BYTES)?;
                 w.i64(*timestamp);
             }
-            Self::ListMessageDigests { conversation_id } => {
+            Self::ListMessageDigests {
+                conversation_id,
+                offset,
+                limit,
+            } => {
                 w.u8(12);
                 w.str(conversation_id, 128)?;
+                w.u32(*offset);
+                w.u32(*limit);
             }
             Self::UpdateDeliveryStatus {
                 msg_id,
@@ -458,6 +528,60 @@ impl VaultRequest {
                 w.i64(*updated_at);
             }
             Self::Shutdown => w.u8(14),
+            Self::SignKeyBinding { destination } => {
+                w.u8(15);
+                w.str(destination, 1_024)?;
+            }
+            Self::SaveContact(c) => {
+                w.u8(16);
+                w.str(&c.id, 256)?;
+                w.str(&c.nickname, 256)?;
+                w.str(&c.destination, 1_024)?;
+                w.fixed(&c.signing_public);
+                w.fixed(&c.x25519_public);
+                w.opt_str(c.route_override.as_deref(), 256)?;
+                w.bool(c.verified);
+                w.i64(c.created_at);
+            }
+            Self::ListContacts => w.u8(17),
+            Self::SendDirectMessage {
+                peer_id,
+                peer,
+                destination,
+                route_override,
+                conversation_id,
+                timestamp,
+                plaintext,
+            } => {
+                w.u8(18);
+                w.str(peer_id, 256)?;
+                w.peer_identity(peer);
+                w.str(destination, 1_024)?;
+                w.opt_str(route_override.as_deref(), 256)?;
+                w.str(conversation_id, 128)?;
+                w.i64(*timestamp);
+                w.bytes(plaintext, 16_000)?;
+            }
+            Self::ListMessages {
+                conversation_id,
+                peer_id,
+                peer,
+                limit,
+            } => {
+                w.u8(19);
+                w.str(conversation_id, 128)?;
+                w.opt_str(peer_id.as_deref(), 256)?;
+                match peer {
+                    Some(p) => {
+                        w.u8(1);
+                        w.peer_identity(p);
+                    }
+                    None => w.u8(0),
+                }
+                w.u32(*limit);
+            }
+            Self::ListPendingOutbox => w.u8(20),
+            Self::GetAuthorizedPeers => w.u8(21),
         }
         Ok(w.finish())
     }
@@ -487,6 +611,7 @@ impl VaultRequest {
             6 => Self::SignMemberAddition {
                 conversation_id: r.str(128)?,
                 new_member: r.peer_endpoint()?,
+                member_binding_sig: r.fixed::<64>()?,
                 added_at: r.i64()?,
             },
             7 => Self::RatchetEncrypt {
@@ -540,6 +665,8 @@ impl VaultRequest {
             },
             12 => Self::ListMessageDigests {
                 conversation_id: r.str(128)?,
+                offset: r.u32()?,
+                limit: r.u32()?,
             },
             13 => {
                 let msg_id = r.fixed::<32>()?;
@@ -557,6 +684,47 @@ impl VaultRequest {
                 }
             }
             14 => Self::Shutdown,
+            15 => Self::SignKeyBinding {
+                destination: r.str(1_024)?,
+            },
+            16 => Self::SaveContact(DecryptedContact {
+                id: r.str(256)?,
+                nickname: r.str(256)?,
+                destination: r.str(1_024)?,
+                signing_public: r.fixed::<32>()?,
+                x25519_public: r.fixed::<32>()?,
+                route_override: r.opt_str(256)?,
+                verified: r.bool()?,
+                created_at: r.i64()?,
+            }),
+            17 => Self::ListContacts,
+            18 => Self::SendDirectMessage {
+                peer_id: r.str(256)?,
+                peer: r.peer_identity()?,
+                destination: r.str(1_024)?,
+                route_override: r.opt_str(256)?,
+                conversation_id: r.str(128)?,
+                timestamp: r.i64()?,
+                plaintext: r.bytes(16_000)?,
+            },
+            19 => {
+                let conversation_id = r.str(128)?;
+                let peer_id = r.opt_str(256)?;
+                let peer = if r.bool()? {
+                    Some(r.peer_identity()?)
+                } else {
+                    None
+                };
+                let limit = r.u32()?;
+                Self::ListMessages {
+                    conversation_id,
+                    peer_id,
+                    peer,
+                    limit,
+                }
+            }
+            20 => Self::ListPendingOutbox,
+            21 => Self::GetAuthorizedPeers,
             _ => return Err(invalid_data("unknown vault request tag")),
         };
         r.expect_eof()?;
@@ -569,6 +737,7 @@ impl VaultRequest {
 pub enum VaultResponse {
     Ok,
     Status {
+        has_vault: bool,
         unlocked: bool,
         signing_public: Option<[u8; 32]>,
         x25519_public: Option<[u8; 32]>,
@@ -578,6 +747,7 @@ pub enum VaultResponse {
         signing_public: [u8; 32],
         x25519_public: [u8; 32],
         totp_enabled: bool,
+        totp_setup_secret: Option<[u8; 32]>,
     },
     SignedInviteUri(String),
     SignedMemberAdd(SignedMemberAddition),
@@ -586,8 +756,21 @@ pub enum VaultResponse {
         ciphertext: Vec<u8>,
     },
     Plaintext(Vec<u8>),
-    Digests(Vec<[u8; 32]>),
+    Digests {
+        digests: Vec<[u8; 32]>,
+        total: u32,
+        has_more: bool,
+    },
     Error(String),
+    KeyBindingSig([u8; 64]),
+    Contacts(Vec<DecryptedContact>),
+    MessageSaved {
+        msg_id: [u8; 32],
+        status: DeliveryStatus,
+    },
+    Messages(Vec<DecryptedMessage>),
+    PendingOutbox(Vec<PendingOutboxEntry>),
+    AuthorizedPeers(Vec<PeerEndpoint>),
 }
 
 impl VaultResponse {
@@ -596,12 +779,14 @@ impl VaultResponse {
         match self {
             Self::Ok => w.u8(1),
             Self::Status {
+                has_vault,
                 unlocked,
                 signing_public,
                 x25519_public,
                 failed_attempts,
             } => {
                 w.u8(2);
+                w.bool(*has_vault);
                 w.bool(*unlocked);
                 w.opt_fixed32(signing_public.as_ref());
                 w.opt_fixed32(x25519_public.as_ref());
@@ -611,11 +796,13 @@ impl VaultResponse {
                 signing_public,
                 x25519_public,
                 totp_enabled,
+                totp_setup_secret,
             } => {
                 w.u8(3);
                 w.fixed(signing_public);
                 w.fixed(x25519_public);
                 w.bool(*totp_enabled);
+                w.opt_fixed32(totp_setup_secret.as_ref());
             }
             Self::SignedInviteUri(uri) => {
                 w.u8(4);
@@ -625,6 +812,8 @@ impl VaultResponse {
                 w.u8(5);
                 w.str(&cert.conversation_id, 128)?;
                 w.peer_endpoint(&cert.new_member)?;
+                w.fixed(&cert.member_sig_hi);
+                w.fixed(&cert.member_sig_lo);
                 w.fixed(&cert.added_by_signing);
                 w.i64(cert.added_at);
                 w.fixed(&cert.signature_hi);
@@ -639,13 +828,86 @@ impl VaultResponse {
                 w.u8(7);
                 w.bytes(bytes, MAX_IPC_FRAME_BYTES)?;
             }
-            Self::Digests(digests) => {
+            Self::Digests {
+                digests,
+                total,
+                has_more,
+            } => {
                 w.u8(8);
                 w.keys32(digests, MAX_DIGESTS_IPC)?;
+                w.u32(*total);
+                w.bool(*has_more);
             }
             Self::Error(msg) => {
                 w.u8(9);
                 w.str(msg, 1_024)?;
+            }
+            Self::KeyBindingSig(sig) => {
+                w.u8(10);
+                w.fixed(sig);
+            }
+            Self::Contacts(list) => {
+                if list.len() > MAX_CONTACTS_IPC {
+                    return Err(invalid_data("too many contacts in IPC response"));
+                }
+                w.u8(11);
+                w.u32(list.len() as u32);
+                for c in list {
+                    w.str(&c.id, 256)?;
+                    w.str(&c.nickname, 256)?;
+                    w.str(&c.destination, 1_024)?;
+                    w.fixed(&c.signing_public);
+                    w.fixed(&c.x25519_public);
+                    w.opt_str(c.route_override.as_deref(), 256)?;
+                    w.bool(c.verified);
+                    w.i64(c.created_at);
+                }
+            }
+            Self::MessageSaved { msg_id, status } => {
+                w.u8(12);
+                w.fixed(msg_id);
+                w.u8(status.as_i64() as u8);
+            }
+            Self::Messages(list) => {
+                if list.len() > MAX_MESSAGES_IPC {
+                    return Err(invalid_data("too many messages in IPC response"));
+                }
+                w.u8(13);
+                w.u32(list.len() as u32);
+                for m in list {
+                    w.fixed(&m.msg_id);
+                    w.bool(m.outgoing);
+                    w.str(&m.body, 16_000)?;
+                    w.i64(m.timestamp);
+                    w.u8(m.status.as_i64() as u8);
+                }
+            }
+            Self::PendingOutbox(list) => {
+                if list.len() > MAX_OUTBOX_IPC {
+                    return Err(invalid_data("too many outbox entries in IPC response"));
+                }
+                w.u8(14);
+                w.u32(list.len() as u32);
+                for e in list {
+                    w.fixed(&e.msg_id);
+                    w.str(&e.conversation_id, 128)?;
+                    w.str(&e.destination, 1_024)?;
+                    w.opt_str(e.route_override.as_deref(), 256)?;
+                    w.bytes(&e.packet_blob, 20_000)?;
+                    w.u8(e.status.as_i64() as u8);
+                    w.u32(e.attempts);
+                    w.i64(e.updated_at);
+                }
+            }
+            Self::AuthorizedPeers(peers) => {
+                if peers.len() > MAX_CONTACTS_IPC {
+                    return Err(invalid_data("too many authorized peers in IPC response"));
+                }
+                w.u8(15);
+                w.u32(peers.len() as u32);
+                for p in peers {
+                    w.peer_endpoint(p)?;
+                }
             }
         }
         Ok(w.finish())
@@ -657,6 +919,7 @@ impl VaultResponse {
         let resp = match tag {
             1 => Self::Ok,
             2 => Self::Status {
+                has_vault: r.bool()?,
                 unlocked: r.bool()?,
                 signing_public: r.opt_fixed32()?,
                 x25519_public: r.opt_fixed32()?,
@@ -666,11 +929,14 @@ impl VaultResponse {
                 signing_public: r.fixed::<32>()?,
                 x25519_public: r.fixed::<32>()?,
                 totp_enabled: r.bool()?,
+                totp_setup_secret: r.opt_fixed32()?,
             },
             4 => Self::SignedInviteUri(r.str(4_096)?),
             5 => Self::SignedMemberAdd(SignedMemberAddition {
                 conversation_id: r.str(128)?,
                 new_member: r.peer_endpoint()?,
+                member_sig_hi: r.fixed::<32>()?,
+                member_sig_lo: r.fixed::<32>()?,
                 added_by_signing: r.fixed::<32>()?,
                 added_at: r.i64()?,
                 signature_hi: r.fixed::<32>()?,
@@ -681,8 +947,88 @@ impl VaultResponse {
                 ciphertext: r.bytes(MAX_IPC_FRAME_BYTES)?,
             },
             7 => Self::Plaintext(r.bytes(MAX_IPC_FRAME_BYTES)?),
-            8 => Self::Digests(r.keys32(MAX_DIGESTS_IPC)?),
+            8 => Self::Digests {
+                digests: r.keys32(MAX_DIGESTS_IPC)?,
+                total: r.u32()?,
+                has_more: r.bool()?,
+            },
             9 => Self::Error(r.str(1_024)?),
+            10 => Self::KeyBindingSig(r.fixed::<64>()?),
+            11 => {
+                let count = r.u32()? as usize;
+                if count > MAX_CONTACTS_IPC {
+                    return Err(invalid_data("too many contacts in IPC response"));
+                }
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    list.push(DecryptedContact {
+                        id: r.str(256)?,
+                        nickname: r.str(256)?,
+                        destination: r.str(1_024)?,
+                        signing_public: r.fixed::<32>()?,
+                        x25519_public: r.fixed::<32>()?,
+                        route_override: r.opt_str(256)?,
+                        verified: r.bool()?,
+                        created_at: r.i64()?,
+                    });
+                }
+                Self::Contacts(list)
+            }
+            12 => Self::MessageSaved {
+                msg_id: r.fixed::<32>()?,
+                status: DeliveryStatus::from_i64(i64::from(r.u8()?))
+                    .map_err(|_| invalid_data("invalid delivery status"))?,
+            },
+            13 => {
+                let count = r.u32()? as usize;
+                if count > MAX_MESSAGES_IPC {
+                    return Err(invalid_data("too many messages in IPC response"));
+                }
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    list.push(DecryptedMessage {
+                        msg_id: r.fixed::<32>()?,
+                        outgoing: r.bool()?,
+                        body: r.str(16_000)?,
+                        timestamp: r.i64()?,
+                        status: DeliveryStatus::from_i64(i64::from(r.u8()?))
+                            .map_err(|_| invalid_data("invalid delivery status"))?,
+                    });
+                }
+                Self::Messages(list)
+            }
+            14 => {
+                let count = r.u32()? as usize;
+                if count > MAX_OUTBOX_IPC {
+                    return Err(invalid_data("too many outbox entries in IPC response"));
+                }
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    list.push(PendingOutboxEntry {
+                        msg_id: r.fixed::<32>()?,
+                        conversation_id: r.str(128)?,
+                        destination: r.str(1_024)?,
+                        route_override: r.opt_str(256)?,
+                        packet_blob: r.bytes(20_000)?,
+                        status: DeliveryStatus::from_i64(i64::from(r.u8()?))
+                            .map_err(|_| invalid_data("invalid delivery status"))?,
+                        attempts: r.u32()?,
+                        updated_at: r.i64()?,
+                    });
+                }
+                Self::PendingOutbox(list)
+            }
+            15 => {
+                let count = r.u32()? as usize;
+                if count > MAX_CONTACTS_IPC {
+                    return Err(invalid_data("too many authorized peers in IPC response"));
+                }
+                let mut list = Vec::with_capacity(count);
+                for _ in 0..count {
+                    list.push(r.peer_endpoint()?);
+                }
+                Self::AuthorizedPeers(list)
+            }
             _ => return Err(invalid_data("unknown vault response tag")),
         };
         r.expect_eof()?;
@@ -776,6 +1122,58 @@ impl VaultService {
         }
     }
 
+    fn persist_ratchet(&self, peer_id: &str) -> Result<(), String> {
+        let Some(store) = self.store.as_ref() else {
+            return Ok(());
+        };
+        let sealed = self
+            .enclave
+            .export_peer_ratchet(peer_id)
+            .map_err(|err| err.to_string())?;
+        store
+            .upsert_ratchet(&RatchetRecord {
+                peer_id: peer_id.to_owned(),
+                nonce: sealed.nonce,
+                ciphertext: sealed.ciphertext,
+                updated_at: unix_now_secs() as i64,
+            })
+            .map_err(|err| err.to_string())
+    }
+
+    fn load_decrypted_contacts(&self) -> Result<Vec<DecryptedContact>, String> {
+        let Some(store) = self.store.as_ref() else {
+            return Err("local store unavailable".to_owned());
+        };
+        let rows = store.list_contacts().map_err(|err| err.to_string())?;
+        let mut out = Vec::with_capacity(rows.len().min(MAX_CONTACTS_IPC));
+        for row in rows.into_iter().take(MAX_CONTACTS_IPC) {
+            let plain = self
+                .enclave
+                .decrypt_contact(
+                    &row.id,
+                    row.verified,
+                    row.created_at,
+                    &SealedBox {
+                        nonce: row.nonce,
+                        ciphertext: row.ciphertext,
+                    },
+                )
+                .map_err(|err| err.to_string())?;
+            let payload = ContactPayload::decode(&plain).map_err(|err| err.to_string())?;
+            out.push(DecryptedContact {
+                id: row.id,
+                nickname: payload.nickname,
+                destination: payload.destination,
+                signing_public: payload.signing_public,
+                x25519_public: payload.x25519_public,
+                route_override: payload.route_override,
+                verified: row.verified,
+                created_at: row.created_at,
+            });
+        }
+        Ok(out)
+    }
+
     /// Processes a single allowlisted `VaultRequest`.
     /// Returns `(response, keep_running)`.
     pub fn handle_request(
@@ -792,11 +1190,14 @@ impl VaultService {
 
         match req {
             VaultRequest::Status => {
+                let has_vault =
+                    self.header.is_some() || self.header_path.as_ref().is_some_and(|p| p.exists());
                 let unlocked = self.enclave.is_unlocked();
                 let signing_public = self.enclave.signing_public_key().ok();
                 let x25519_public = self.enclave.x25519_public_key().ok();
                 (
                     VaultResponse::Status {
+                        has_vault,
                         unlocked,
                         signing_public,
                         x25519_public,
@@ -810,6 +1211,21 @@ impl VaultService {
                 mut keyfile,
                 enable_totp,
             } => {
+                let already_exists =
+                    self.header.is_some() || self.header_path.as_ref().is_some_and(|p| p.exists());
+                if already_exists {
+                    securezero(&mut passphrase);
+                    if let Some(ref mut kf) = keyfile {
+                        securezero(kf);
+                    }
+                    return (
+                        VaultResponse::Error(
+                            "vault already exists; refusing to overwrite identity".to_owned(),
+                        ),
+                        true,
+                    );
+                }
+
                 let res = self
                     .enclave
                     .create(&passphrase, keyfile.as_deref(), enable_totp);
@@ -819,10 +1235,17 @@ impl VaultService {
                 }
                 match res {
                     Ok((header, totp_secret)) => {
-                        if let Some(ref path) = self.header_path {
-                            let _ = save_vault_header(path, &header);
+                        if let Some(ref path) = self.header_path
+                            && let Err(err) = save_vault_header_exclusive(path, &header)
+                        {
+                            self.enclave.zeroize_all();
+                            return (
+                                VaultResponse::Error(format!("failed to save vault header: {err}")),
+                                true,
+                            );
                         }
                         self.header = Some(header);
+                        let totp_setup_secret = totp_secret.as_ref().map(|s| *s.as_array());
                         drop(totp_secret);
                         let resp = match (
                             self.enclave.signing_public_key(),
@@ -833,6 +1256,7 @@ impl VaultService {
                                     signing_public,
                                     x25519_public,
                                     totp_enabled: enable_totp,
+                                    totp_setup_secret,
                                 }
                             }
                             (Err(err), _) | (_, Err(err)) => VaultResponse::Error(err.to_string()),
@@ -873,22 +1297,38 @@ impl VaultService {
                     securezero(kf);
                 }
                 match res {
-                    Ok(()) => match (
-                        self.enclave.signing_public_key(),
-                        self.enclave.x25519_public_key(),
-                    ) {
-                        (Ok(signing_public), Ok(x25519_public)) => (
-                            VaultResponse::VaultIdentity {
-                                signing_public,
-                                x25519_public,
-                                totp_enabled: header.require_totp,
-                            },
-                            true,
-                        ),
-                        (Err(err), _) | (_, Err(err)) => {
-                            (VaultResponse::Error(err.to_string()), true)
+                    Ok(()) => {
+                        if let Some(store) = self.store.as_ref()
+                            && let Ok(ratchets) = store.list_ratchets()
+                        {
+                            for rec in ratchets {
+                                let _ = self.enclave.import_peer_ratchet(
+                                    &rec.peer_id,
+                                    &SealedBox {
+                                        nonce: rec.nonce,
+                                        ciphertext: rec.ciphertext,
+                                    },
+                                );
+                            }
                         }
-                    },
+                        match (
+                            self.enclave.signing_public_key(),
+                            self.enclave.x25519_public_key(),
+                        ) {
+                            (Ok(signing_public), Ok(x25519_public)) => (
+                                VaultResponse::VaultIdentity {
+                                    signing_public,
+                                    x25519_public,
+                                    totp_enabled: header.require_totp,
+                                    totp_setup_secret: None,
+                                },
+                                true,
+                            ),
+                            (Err(err), _) | (_, Err(err)) => {
+                                (VaultResponse::Error(err.to_string()), true)
+                            }
+                        }
+                    }
                     Err(err) => (VaultResponse::Error(err.to_string()), true),
                 }
             }
@@ -939,9 +1379,30 @@ impl VaultService {
                 };
                 (resp, true)
             }
+            VaultRequest::SignKeyBinding { destination } => {
+                if let Err(err) = resolve_route(&destination, None, true) {
+                    return (VaultResponse::Error(err.to_string()), true);
+                }
+                let (signing_public, x25519_public) = match (
+                    self.enclave.signing_public_key(),
+                    self.enclave.x25519_public_key(),
+                ) {
+                    (Ok(s), Ok(x)) => (s, x),
+                    (Err(err), _) | (_, Err(err)) => {
+                        return (VaultResponse::Error(err.to_string()), true);
+                    }
+                };
+                let transcript =
+                    member_key_binding_transcript(&destination, &signing_public, &x25519_public);
+                match self.enclave.sign(&transcript) {
+                    Ok(sig) => (VaultResponse::KeyBindingSig(sig), true),
+                    Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
             VaultRequest::SignMemberAddition {
                 conversation_id,
                 new_member,
+                member_binding_sig,
                 added_at,
             } => {
                 if let Err(err) = validate_conversation_id(&conversation_id) {
@@ -954,6 +1415,20 @@ impl VaultService {
                 ) {
                     return (VaultResponse::Error(err.to_string()), true);
                 }
+                let bind_tx = member_key_binding_transcript(
+                    &new_member.destination,
+                    &new_member.signing_public,
+                    &new_member.x25519_public,
+                );
+                if !VaultEnclave::verify(&new_member.signing_public, &bind_tx, &member_binding_sig)
+                {
+                    return (
+                        VaultResponse::Error(
+                            "new member key-binding signature verification failed".to_owned(),
+                        ),
+                        true,
+                    );
+                }
                 let added_by_signing = match self.enclave.signing_public_key() {
                     Ok(pk) => pk,
                     Err(err) => return (VaultResponse::Error(err.to_string()), true),
@@ -961,6 +1436,7 @@ impl VaultService {
                 let transcript = member_addition_signing_transcript(
                     &conversation_id,
                     &new_member,
+                    &member_binding_sig,
                     &added_by_signing,
                     added_at,
                 );
@@ -969,6 +1445,7 @@ impl VaultService {
                         VaultResponse::SignedMemberAdd(SignedMemberAddition::from_signature(
                             conversation_id,
                             new_member,
+                            member_binding_sig,
                             added_by_signing,
                             added_at,
                             sig,
@@ -983,23 +1460,32 @@ impl VaultService {
                 peer,
                 conversation_id,
                 timestamp,
-                plaintext,
-            } => match self.enclave.ratchet_encrypt(
-                &peer_id,
-                &peer,
-                &conversation_id,
-                timestamp,
-                &plaintext,
-            ) {
-                Ok(sealed) => (
-                    VaultResponse::SealedWire {
-                        nonce: sealed.nonce,
-                        ciphertext: sealed.ciphertext,
-                    },
-                    true,
-                ),
-                Err(err) => (VaultResponse::Error(err.to_string()), true),
-            },
+                mut plaintext,
+            } => {
+                let res = self.enclave.ratchet_encrypt(
+                    &peer_id,
+                    &peer,
+                    &conversation_id,
+                    timestamp,
+                    &plaintext,
+                );
+                securezero(&mut plaintext);
+                match res {
+                    Ok(sealed) => {
+                        if let Err(err) = self.persist_ratchet(&peer_id) {
+                            return (VaultResponse::Error(err), true);
+                        }
+                        (
+                            VaultResponse::SealedWire {
+                                nonce: sealed.nonce,
+                                ciphertext: sealed.ciphertext,
+                            },
+                            true,
+                        )
+                    }
+                    Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
             VaultRequest::RatchetDecrypt {
                 peer_id,
                 peer,
@@ -1016,7 +1502,12 @@ impl VaultService {
                     timestamp,
                     &sealed,
                 ) {
-                    Ok(plaintext) => (VaultResponse::Plaintext(plaintext), true),
+                    Ok(plaintext) => {
+                        if let Err(err) = self.persist_ratchet(&peer_id) {
+                            return (VaultResponse::Error(err), true);
+                        }
+                        (VaultResponse::Plaintext(plaintext), true)
+                    }
                     Err(err) => (VaultResponse::Error(err.to_string()), true),
                 }
             }
@@ -1024,22 +1515,26 @@ impl VaultService {
                 conversation_id,
                 timestamp,
                 recipient_x25519_publics,
-                plaintext,
-            } => match self.enclave.seal_for_peers(
-                &conversation_id,
-                timestamp,
-                &recipient_x25519_publics,
-                &plaintext,
-            ) {
-                Ok(sealed) => (
-                    VaultResponse::SealedWire {
-                        nonce: sealed.nonce,
-                        ciphertext: sealed.ciphertext,
-                    },
-                    true,
-                ),
-                Err(err) => (VaultResponse::Error(err.to_string()), true),
-            },
+                mut plaintext,
+            } => {
+                let res = self.enclave.seal_for_peers(
+                    &conversation_id,
+                    timestamp,
+                    &recipient_x25519_publics,
+                    &plaintext,
+                );
+                securezero(&mut plaintext);
+                match res {
+                    Ok(sealed) => (
+                        VaultResponse::SealedWire {
+                            nonce: sealed.nonce,
+                            ciphertext: sealed.ciphertext,
+                        },
+                        true,
+                    ),
+                    Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
             VaultRequest::OpenGroupMessage {
                 conversation_id,
                 timestamp,
@@ -1084,15 +1579,31 @@ impl VaultService {
                     Err(err) => (VaultResponse::Error(err.to_string()), true),
                 }
             }
-            VaultRequest::ListMessageDigests { conversation_id } => {
+            VaultRequest::ListMessageDigests {
+                conversation_id,
+                offset,
+                limit,
+            } => {
                 let Some(store) = self.store.as_ref() else {
                     return (
                         VaultResponse::Error("local store unavailable".to_owned()),
                         true,
                     );
                 };
-                match store.list_message_digests(&conversation_id) {
-                    Ok(digests) => (VaultResponse::Digests(digests), true),
+                let clamped = (limit as usize).clamp(1, MAX_DIGESTS_IPC);
+                let off = offset as usize;
+                match store.list_message_digests_page(&conversation_id, off, clamped) {
+                    Ok((digests, total)) => {
+                        let has_more = off.saturating_add(digests.len()) < total;
+                        (
+                            VaultResponse::Digests {
+                                digests,
+                                total: u32::try_from(total).unwrap_or(u32::MAX),
+                                has_more,
+                            },
+                            true,
+                        )
+                    }
                     Err(err) => (VaultResponse::Error(err.to_string()), true),
                 }
             }
@@ -1103,6 +1614,10 @@ impl VaultService {
                 increment_attempts,
                 updated_at,
             } => {
+                let dest_tag = self
+                    .enclave
+                    .outbox_destination_tag(&destination)
+                    .unwrap_or_else(|_| fallback_outbox_tag(&destination));
                 let Some(store) = self.store.as_mut() else {
                     return (
                         VaultResponse::Error("local store unavailable".to_owned()),
@@ -1111,13 +1626,358 @@ impl VaultService {
                 };
                 match store.update_outbox_status(
                     &msg_id,
-                    &destination,
+                    &dest_tag,
                     status,
                     increment_attempts,
                     updated_at,
                 ) {
                     Ok(_) => (VaultResponse::Ok, true),
                     Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
+            VaultRequest::SaveContact(contact) => {
+                let Some(store) = self.store.as_ref() else {
+                    return (
+                        VaultResponse::Error("local store unavailable".to_owned()),
+                        true,
+                    );
+                };
+                if let Err(err) = resolve_route(
+                    &contact.destination,
+                    contact.route_override.as_deref(),
+                    true,
+                ) {
+                    return (VaultResponse::Error(err.to_string()), true);
+                }
+                let encoded = match (ContactPayload {
+                    nickname: contact.nickname,
+                    destination: contact.destination,
+                    route_override: contact.route_override,
+                    signing_public: contact.signing_public,
+                    x25519_public: contact.x25519_public,
+                })
+                .encode()
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                let sealed = match self.enclave.encrypt_contact(
+                    &contact.id,
+                    contact.verified,
+                    contact.created_at,
+                    &encoded,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                match store.upsert_contact(&ContactRecord {
+                    id: contact.id,
+                    nonce: sealed.nonce,
+                    ciphertext: sealed.ciphertext,
+                    verified: contact.verified,
+                    created_at: contact.created_at,
+                }) {
+                    Ok(()) => (VaultResponse::Ok, true),
+                    Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
+            VaultRequest::ListContacts => match self.load_decrypted_contacts() {
+                Ok(list) => (VaultResponse::Contacts(list), true),
+                Err(err) => (VaultResponse::Error(err), true),
+            },
+            VaultRequest::SendDirectMessage {
+                peer_id,
+                peer,
+                destination,
+                route_override,
+                conversation_id,
+                timestamp,
+                mut plaintext,
+            } => {
+                let Some(store) = self.store.as_ref() else {
+                    securezero(&mut plaintext);
+                    return (
+                        VaultResponse::Error("local store unavailable".to_owned()),
+                        true,
+                    );
+                };
+                if let Err(err) = resolve_route(&destination, route_override.as_deref(), true) {
+                    securezero(&mut plaintext);
+                    return (VaultResponse::Error(err.to_string()), true);
+                }
+                if let Err(err) = validate_conversation_id(&conversation_id) {
+                    securezero(&mut plaintext);
+                    return (VaultResponse::Error(err.to_string()), true);
+                }
+
+                let sealed_wire = match self.enclave.ratchet_encrypt(
+                    &peer_id,
+                    &peer,
+                    &conversation_id,
+                    timestamp,
+                    &plaintext,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        securezero(&mut plaintext);
+                        return (VaultResponse::Error(err.to_string()), true);
+                    }
+                };
+                if let Err(err) = self.persist_ratchet(&peer_id) {
+                    securezero(&mut plaintext);
+                    return (VaultResponse::Error(err), true);
+                }
+
+                let msg_id = compute_message_id(
+                    &conversation_id,
+                    timestamp,
+                    &sealed_wire.nonce,
+                    &sealed_wire.ciphertext,
+                );
+                let wire_bytes = match (SyncWirePacket::EncryptedMessage {
+                    conversation_id: conversation_id.clone(),
+                    timestamp,
+                    nonce: sealed_wire.nonce,
+                    ciphertext: sealed_wire.ciphertext,
+                })
+                .encode()
+                {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        securezero(&mut plaintext);
+                        return (VaultResponse::Error(err.to_string()), true);
+                    }
+                };
+
+                let stored_sealed = self.enclave.encrypt_stored_message(
+                    &msg_id,
+                    &conversation_id,
+                    timestamp,
+                    true,
+                    &plaintext,
+                );
+                securezero(&mut plaintext);
+                let stored_sealed = match stored_sealed {
+                    Ok(s) => s,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+
+                if let Err(err) = store.insert_message(&MessageRecord {
+                    msg_id,
+                    conversation_id: conversation_id.clone(),
+                    nonce: stored_sealed.nonce,
+                    ciphertext: stored_sealed.ciphertext,
+                    timestamp,
+                    status: DeliveryStatus::Saved,
+                }) {
+                    return (VaultResponse::Error(err.to_string()), true);
+                }
+
+                let dest_tag = match self.enclave.outbox_destination_tag(&destination) {
+                    Ok(t) => t,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                let dest_plain = match (OutboxDestinationPayload {
+                    destination,
+                    route_override,
+                })
+                .encode()
+                {
+                    Ok(b) => b,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                let dest_sealed = match self.enclave.encrypt_outbox_destination(
+                    &msg_id,
+                    &conversation_id,
+                    &dest_tag,
+                    &dest_plain,
+                ) {
+                    Ok(s) => s,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+
+                if let Err(err) = store.enqueue_outbox(&OutboxRecord {
+                    msg_id,
+                    conversation_id,
+                    destination_tag: dest_tag,
+                    dest_nonce: dest_sealed.nonce,
+                    dest_ciphertext: dest_sealed.ciphertext,
+                    nonce: sealed_wire.nonce,
+                    packet_blob: wire_bytes,
+                    status: DeliveryStatus::Saved,
+                    attempts: 0,
+                    queued_at: timestamp,
+                    updated_at: timestamp,
+                }) {
+                    return (VaultResponse::Error(err.to_string()), true);
+                }
+
+                (
+                    VaultResponse::MessageSaved {
+                        msg_id,
+                        status: DeliveryStatus::Saved,
+                    },
+                    true,
+                )
+            }
+            VaultRequest::ListMessages {
+                conversation_id,
+                peer_id,
+                peer,
+                limit,
+            } => {
+                let Some(store) = self.store.as_ref() else {
+                    return (
+                        VaultResponse::Error("local store unavailable".to_owned()),
+                        true,
+                    );
+                };
+                let clamped = (limit as usize).clamp(1, MAX_MESSAGES_IPC);
+                let rows = match store.list_messages(&conversation_id, clamped) {
+                    Ok(r) => r,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                let mut out = Vec::with_capacity(rows.len());
+                let mut approx_bytes = 64usize;
+                for row in rows {
+                    let stored_box = SealedBox {
+                        nonce: row.nonce,
+                        ciphertext: row.ciphertext.clone(),
+                    };
+                    let decoded = if let Ok((outgoing, plain)) =
+                        self.enclave.decrypt_stored_message(
+                            &row.msg_id,
+                            &row.conversation_id,
+                            row.timestamp,
+                            &stored_box,
+                        ) {
+                        Some((outgoing, plain))
+                    } else if let (Some(pid), Some(peer_id_keys)) =
+                        (peer_id.as_deref(), peer.as_ref())
+                    {
+                        let wire = SealedPeerMessage {
+                            nonce: row.nonce,
+                            ciphertext: row.ciphertext,
+                        };
+                        match self.enclave.ratchet_decrypt(
+                            pid,
+                            peer_id_keys,
+                            &row.conversation_id,
+                            row.timestamp,
+                            &wire,
+                        ) {
+                            Ok(plain) => {
+                                let _ = self.persist_ratchet(pid);
+                                // Re-seal immediately under `storage_key` so history survives wiped wire keys.
+                                if let Ok(resealed) = self.enclave.encrypt_stored_message(
+                                    &row.msg_id,
+                                    &row.conversation_id,
+                                    row.timestamp,
+                                    false,
+                                    &plain,
+                                ) {
+                                    let _ = store.replace_message_ciphertext(
+                                        &row.msg_id,
+                                        &resealed.nonce,
+                                        &resealed.ciphertext,
+                                    );
+                                }
+                                Some((false, plain))
+                            }
+                            Err(_) => None,
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((outgoing, plain)) = decoded {
+                        let body = String::from_utf8_lossy(&plain).into_owned();
+                        let entry_size = 32 + 1 + 4 + body.len() + 8 + 1;
+                        if approx_bytes.saturating_add(entry_size) > MAX_IPC_FRAME_BYTES - 1_024 {
+                            break;
+                        }
+                        approx_bytes = approx_bytes.saturating_add(entry_size);
+                        out.push(DecryptedMessage {
+                            msg_id: row.msg_id,
+                            outgoing,
+                            body,
+                            timestamp: row.timestamp,
+                            status: row.status,
+                        });
+                    }
+                }
+                (VaultResponse::Messages(out), true)
+            }
+            VaultRequest::ListPendingOutbox => {
+                let Some(store) = self.store.as_ref() else {
+                    return (
+                        VaultResponse::Error("local store unavailable".to_owned()),
+                        true,
+                    );
+                };
+                if !self.enclave.is_unlocked() {
+                    return (VaultResponse::PendingOutbox(Vec::new()), true);
+                }
+                let rows = match store.list_pending_outbox() {
+                    Ok(r) => r,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                let mut out = Vec::new();
+                let mut approx_bytes = 64usize;
+                for row in rows {
+                    if out.len() >= MAX_OUTBOX_IPC {
+                        break;
+                    }
+                    let Ok(plain_dest) = self.enclave.decrypt_outbox_destination(
+                        &row.msg_id,
+                        &row.conversation_id,
+                        &row.destination_tag,
+                        &SealedBox {
+                            nonce: row.dest_nonce,
+                            ciphertext: row.dest_ciphertext,
+                        },
+                    ) else {
+                        continue;
+                    };
+                    let Ok(dest) = OutboxDestinationPayload::decode(&plain_dest) else {
+                        continue;
+                    };
+                    let entry_size = 128 + dest.destination.len() + row.packet_blob.len();
+                    if approx_bytes.saturating_add(entry_size) > MAX_IPC_FRAME_BYTES - 1_024 {
+                        break;
+                    }
+                    approx_bytes = approx_bytes.saturating_add(entry_size);
+                    out.push(PendingOutboxEntry {
+                        msg_id: row.msg_id,
+                        conversation_id: row.conversation_id,
+                        destination: dest.destination,
+                        route_override: dest.route_override,
+                        packet_blob: row.packet_blob,
+                        status: row.status,
+                        attempts: row.attempts,
+                        updated_at: row.updated_at,
+                    });
+                }
+                (VaultResponse::PendingOutbox(out), true)
+            }
+            VaultRequest::GetAuthorizedPeers => {
+                if !self.enclave.is_unlocked() {
+                    return (VaultResponse::AuthorizedPeers(Vec::new()), true);
+                }
+                match self.load_decrypted_contacts() {
+                    Ok(list) => {
+                        let peers = list
+                            .into_iter()
+                            .map(|c| PeerEndpoint {
+                                destination: c.destination,
+                                signing_public: c.signing_public,
+                                x25519_public: c.x25519_public,
+                                route_override: c.route_override,
+                            })
+                            .collect();
+                        (VaultResponse::AuthorizedPeers(peers), true)
+                    }
+                    Err(err) => (VaultResponse::Error(err), true),
                 }
             }
             VaultRequest::Shutdown => {
@@ -1153,7 +2013,13 @@ pub fn serve_vault_pipe<R: Read, W: Write>(
             }
             Err(err) => (VaultResponse::Error(err.to_string()), true),
         };
-        let encoded = resp.encode()?;
+        let encoded = match resp.encode() {
+            Ok(bytes) if bytes.len() <= MAX_IPC_FRAME_BYTES => bytes,
+            Ok(_) => {
+                VaultResponse::Error("IPC response exceeded frame limit".to_owned()).encode()?
+            }
+            Err(err) => VaultResponse::Error(err.to_string()).encode()?,
+        };
         write_frame(writer, &encoded)?;
         if !keep_running {
             break;
@@ -1162,9 +2028,28 @@ pub fn serve_vault_pipe<R: Read, W: Write>(
     Ok(())
 }
 
-/// Returns the OS-standard local data directory where `oort.sqlite` and `vault.bin` reside.
+/// Returns the OS-standard vault subdirectory where `oort.sqlite` and `vault.bin` reside.
+/// Kept separate from `config.toml` so `Screen` can save settings while blocked from vault files.
 pub fn default_vault_dir() -> Option<PathBuf> {
-    ProjectDirs::from("org", "oort", "oort").map(|d| d.data_local_dir().to_path_buf())
+    ProjectDirs::from("org", "oort", "oort").map(|d| d.data_local_dir().join("vault"))
+}
+
+/// Derives a deterministic, symmetric direct-message `conversation_id` from two peers'
+/// signing public keys so both `Screen` and `Network` always agree on the same thread ID.
+pub fn dm_conversation_id(a: &[u8; 32], b: &[u8; 32]) -> String {
+    let (first, second) = if a <= b { (a, b) } else { (b, a) };
+    let mut hasher = blake3::Hasher::new_derive_key("oort.dm.convid.v1");
+    hasher.update(first);
+    hasher.update(second);
+    let mut digest = [0u8; 16];
+    hasher.finalize_xof().fill(&mut digest);
+    let mut out = String::with_capacity(3 + 32);
+    out.push_str("dm:");
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn load_vault_header(path: &Path) -> Option<VaultHeader> {
@@ -1172,18 +2057,28 @@ fn load_vault_header(path: &Path) -> Option<VaultHeader> {
     toml::from_str(&text).ok()
 }
 
-fn save_vault_header(path: &Path, header: &VaultHeader) -> io::Result<()> {
+fn save_vault_header_exclusive(path: &Path, header: &VaultHeader) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let text = toml::to_string(header)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
-    fs::write(path, text)?;
+
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
+    let mut file = opts.open(path)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -1220,7 +2115,7 @@ pub fn build_macos_seatbelt_profile(role: ProcessRole, vault_dir: Option<&Path>)
                 ));
             }
             profile.push_str(
-                "(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"127.0.0.1:*\") (remote ip \"localhost:*\"))",
+                "(deny network-outbound (remote ip \"*:*\"))(allow network-outbound (remote ip \"localhost:*\"))",
             );
             Some(profile)
         }
@@ -1336,6 +2231,183 @@ fn build_linux_no_inet_bpf_for(expected_arch: u32, sys_socket: u32) -> [SockFilt
     ]
 }
 
+/// Resolves the deepest existing ancestor of `path` with `fs::canonicalize` and
+/// re-attaches any not-yet-created trailing components so sandboxing handles both
+/// existing and freshly initialized vault directories identically.
+#[cfg(any(target_os = "linux", test))]
+fn resolve_sandbox_path(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut missing = Vec::new();
+    while !existing.exists() {
+        match (existing.file_name(), existing.parent()) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                missing.push(name.to_os_string());
+                existing = parent.to_path_buf();
+            }
+            _ => break,
+        }
+    }
+    let mut base = fs::canonicalize(&existing).unwrap_or(existing);
+    for comp in missing.into_iter().rev() {
+        base.push(comp);
+    }
+    base
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LandlockRulesetAttr {
+    handled_access_fs: u64,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C, packed)]
+struct LandlockPathBeneathAttr {
+    allowed_access: u64,
+    parent_fd: i32,
+}
+
+/// Applies Linux Landlock LSM (ABI v1+) to allow filesystem access outside `vault_dir`
+/// while denying all access to `vault_dir` and everything inside it.
+/// Gracefully reports and returns `Ok(())` only if the kernel lacks Landlock (`ENOSYS`/`EOPNOTSUPP`);
+/// all other errors fail closed.
+#[cfg(target_os = "linux")]
+fn apply_linux_landlock_block_vault(vault_dir: &Path) -> io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_long, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Component;
+
+    const SYS_LANDLOCK_CREATE_RULESET: c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: c_long = 446;
+    const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1 << 0;
+    const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
+    const O_PATH: c_int = 0x20_0000;
+    const O_CLOEXEC: c_int = 0x08_0000;
+    const ENOSYS: i32 = 38;
+    const EOPNOTSUPP: i32 = 95;
+
+    const FS_FILE_ACCESS: u64 = (1 << 0) | (1 << 1) | (1 << 2);
+    const FS_DIR_ACCESS: u64 = 0x1FFF;
+
+    unsafe extern "C" {
+        fn syscall(num: c_long, ...) -> c_long;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+    }
+
+    // SAFETY: Querying Landlock ABI version ignores the attr pointer when size is 0.
+    let abi = unsafe {
+        syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            core::ptr::null::<c_void>(),
+            0usize,
+            LANDLOCK_CREATE_RULESET_VERSION,
+        )
+    };
+    if abi < 0 {
+        let err = io::Error::last_os_error();
+        if matches!(err.raw_os_error(), Some(ENOSYS | EOPNOTSUPP)) {
+            eprintln!("oort sandbox notice: Linux kernel does not support Landlock ({err})");
+            return Ok(());
+        }
+        return Err(err);
+    }
+
+    let attr = LandlockRulesetAttr {
+        handled_access_fs: FS_DIR_ACCESS,
+    };
+    // SAFETY: `attr` is initialized and remains alive for the duration of the syscall.
+    let ruleset_fd = unsafe {
+        syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            (&attr as *const LandlockRulesetAttr) as *const c_void,
+            core::mem::size_of::<LandlockRulesetAttr>(),
+            0u32,
+        )
+    } as c_int;
+    if ruleset_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    let target = resolve_sandbox_path(vault_dir);
+    let components: Vec<std::ffi::OsString> = target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+
+    let mut current = PathBuf::from("/");
+    for comp in components {
+        if let Ok(entries) = fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                if entry.file_name() == comp {
+                    continue;
+                }
+                let sib_path = entry.path();
+                let Ok(meta) = fs::metadata(&sib_path) else {
+                    continue;
+                };
+                if let Ok(canon_sib) = fs::canonicalize(&sib_path)
+                    && (canon_sib == target || canon_sib.starts_with(&target))
+                {
+                    continue;
+                }
+                let Ok(c_path) = CString::new(sib_path.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                // SAFETY: `c_path` is NUL-terminated; O_PATH opens a path descriptor without reading data.
+                let fd = unsafe { open(c_path.as_ptr(), O_PATH | O_CLOEXEC) };
+                if fd < 0 {
+                    continue;
+                }
+                let allowed_access = if meta.is_dir() {
+                    FS_DIR_ACCESS
+                } else {
+                    FS_FILE_ACCESS
+                };
+                let rule = LandlockPathBeneathAttr {
+                    allowed_access,
+                    parent_fd: fd,
+                };
+                // SAFETY: `rule` is packed to kernel UAPI layout and `fd` is open during this call.
+                let _ = unsafe {
+                    syscall(
+                        SYS_LANDLOCK_ADD_RULE,
+                        ruleset_fd,
+                        LANDLOCK_RULE_PATH_BENEATH,
+                        (&rule as *const LandlockPathBeneathAttr) as *const c_void,
+                        0u32,
+                    )
+                };
+                // SAFETY: `fd` is owned exclusively by this scope.
+                unsafe {
+                    let _ = close(fd);
+                }
+            }
+        }
+        current.push(&comp);
+    }
+
+    // SAFETY: Caller has already enabled PR_SET_NO_NEW_PRIVS on this thread.
+    let rc = unsafe { syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) };
+    let restrict_err = if rc < 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    // SAFETY: `ruleset_fd` is owned exclusively by this scope.
+    unsafe {
+        let _ = close(ruleset_fd);
+    }
+    match restrict_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Applies OS-level sandboxing for the current isolated process role.
 pub fn apply_role_sandbox(role: ProcessRole, vault_dir: Option<&Path>) -> io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -1384,7 +2456,6 @@ pub fn apply_role_sandbox(role: ProcessRole, vault_dir: Option<&Path>) -> io::Re
 
     #[cfg(target_os = "linux")]
     {
-        let _ = vault_dir;
         use std::ffi::{c_int, c_ulong};
         const PR_SET_DUMPABLE: c_int = 4;
         const PR_SET_NO_NEW_PRIVS: c_int = 38;
@@ -1408,6 +2479,31 @@ pub fn apply_role_sandbox(role: ProcessRole, vault_dir: Option<&Path>) -> io::Re
             }
         }
 
+        if matches!(
+            role,
+            ProcessRole::Vault | ProcessRole::Network | ProcessRole::Screen
+        ) {
+            // SAFETY: Required before both seccomp and Landlock self-restriction.
+            let rc = unsafe {
+                prctl(
+                    PR_SET_NO_NEW_PRIVS,
+                    1 as c_ulong,
+                    0 as c_ulong,
+                    0 as c_ulong,
+                    0 as c_ulong,
+                )
+            };
+            if rc != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        if matches!(role, ProcessRole::Network | ProcessRole::Screen)
+            && let Some(dir) = vault_dir
+        {
+            apply_linux_landlock_block_vault(dir)?;
+        }
+
         if matches!(role, ProcessRole::Vault | ProcessRole::Screen) {
             #[cfg(target_arch = "x86_64")]
             let bpf = Some(build_linux_no_inet_bpf_for(0xc000_003e, 41));
@@ -1423,24 +2519,13 @@ pub fn apply_role_sandbox(role: ProcessRole, vault_dir: Option<&Path>) -> io::Re
                 };
                 // SAFETY: `prog` points to stack-local `filter` valid for the prctl call.
                 let rc = unsafe {
-                    if prctl(
-                        PR_SET_NO_NEW_PRIVS,
-                        1 as c_ulong,
+                    prctl(
+                        PR_SET_SECCOMP,
+                        SECCOMP_MODE_FILTER,
+                        (&prog as *const SockFprog) as c_ulong,
                         0 as c_ulong,
                         0 as c_ulong,
-                        0 as c_ulong,
-                    ) != 0
-                    {
-                        -1
-                    } else {
-                        prctl(
-                            PR_SET_SECCOMP,
-                            SECCOMP_MODE_FILTER,
-                            (&prog as *const SockFprog) as c_ulong,
-                            0 as c_ulong,
-                            0 as c_ulong,
-                        )
-                    }
+                    )
                 };
                 if rc != 0 {
                     return Err(io::Error::last_os_error());
@@ -1450,10 +2535,187 @@ pub fn apply_role_sandbox(role: ProcessRole, vault_dir: Option<&Path>) -> io::Re
         return Ok(());
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = vault_dir;
+        if matches!(
+            role,
+            ProcessRole::Vault | ProcessRole::Network | ProcessRole::Screen
+        ) {
+            const PROCESS_EXTENSION_POINT_DISABLE_POLICY: i32 = 6;
+            const PROCESS_IMAGE_LOAD_POLICY: i32 = 10;
+            const ERROR_NOT_SUPPORTED: i32 = 50;
+
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetProcessMitigationPolicy(
+                    mitigation_policy: i32,
+                    buffer: *const core::ffi::c_void,
+                    length: usize,
+                ) -> i32;
+            }
+
+            let ext_policy: u32 = 1; // DisableExtensionPoints
+            // SAFETY: Points to a valid 4-byte PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY.
+            let ok_ext = unsafe {
+                SetProcessMitigationPolicy(
+                    PROCESS_EXTENSION_POINT_DISABLE_POLICY,
+                    (&ext_policy as *const u32) as *const core::ffi::c_void,
+                    core::mem::size_of::<u32>(),
+                )
+            };
+            if ok_ext == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_NOT_SUPPORTED) {
+                    return Err(err);
+                }
+            }
+
+            let img_policy: u32 = 0x3; // NoRemoteImages | NoLowMandatoryLabelImages
+            // SAFETY: Points to a valid 4-byte PROCESS_MITIGATION_IMAGE_LOAD_POLICY.
+            let ok_img = unsafe {
+                SetProcessMitigationPolicy(
+                    PROCESS_IMAGE_LOAD_POLICY,
+                    (&img_policy as *const u32) as *const core::ffi::c_void,
+                    core::mem::size_of::<u32>(),
+                )
+            };
+            if ok_img == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(ERROR_NOT_SUPPORTED) {
+                    return Err(err);
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = (role, vault_dir);
         Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct WindowsJobGuard(*mut core::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+unsafe impl Send for WindowsJobGuard {}
+
+#[cfg(target_os = "windows")]
+impl WindowsJobGuard {
+    fn create_kill_on_close() -> Option<Self> {
+        #[repr(C)]
+        struct JobObjectBasicLimitInformation {
+            per_process_user_time_limit: i64,
+            per_job_user_time_limit: i64,
+            limit_flags: u32,
+            minimum_working_set_size: usize,
+            maximum_working_set_size: usize,
+            active_process_limit: u32,
+            affinity: usize,
+            priority_class: u32,
+            scheduling_class: u32,
+        }
+
+        #[repr(C)]
+        struct IoCounters {
+            read_operation_count: u64,
+            write_operation_count: u64,
+            other_operation_count: u64,
+            read_transfer_count: u64,
+            write_transfer_count: u64,
+            other_transfer_count: u64,
+        }
+
+        #[repr(C)]
+        struct JobObjectExtendedLimitInformation {
+            basic_limit_information: JobObjectBasicLimitInformation,
+            io_info: IoCounters,
+            process_memory_limit: usize,
+            job_memory_limit: usize,
+            peak_process_memory_used: usize,
+            peak_job_memory_used: usize,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CreateJobObjectW(
+                job_attributes: *mut core::ffi::c_void,
+                name: *const u16,
+            ) -> *mut core::ffi::c_void;
+            fn SetInformationJobObject(
+                job: *mut core::ffi::c_void,
+                info_class: i32,
+                info: *const core::ffi::c_void,
+                info_len: u32,
+            ) -> i32;
+            fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+        }
+
+        const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+        const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+        // SAFETY: Creates an anonymous job object owned exclusively by this guard.
+        let handle = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
+        if handle.is_null() {
+            return None;
+        }
+
+        // SAFETY: All fields of JobObjectExtendedLimitInformation are integer/usize and zero-valid.
+        let mut info: JobObjectExtendedLimitInformation = unsafe { core::mem::zeroed() };
+        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        // SAFETY: `handle` is valid and `info` matches Win32 layout and size.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&info as *const JobObjectExtendedLimitInformation) as *const core::ffi::c_void,
+                core::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            )
+        };
+        if ok == 0 {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self(handle))
+    }
+
+    fn assign_child(&self, child: &Child) {
+        use std::os::windows::io::AsRawHandle;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AssignProcessToJobObject(
+                job: *mut core::ffi::c_void,
+                process: *mut core::ffi::c_void,
+            ) -> i32;
+        }
+
+        // SAFETY: Both `self.0` and `child.as_raw_handle()` are live handles.
+        unsafe {
+            let _ = AssignProcessToJobObject(self.0, child.as_raw_handle());
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for WindowsJobGuard {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn CloseHandle(object: *mut core::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            // SAFETY: Handle is owned exclusively by this guard and closed once on drop.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
     }
 }
 
@@ -1462,6 +2724,8 @@ struct ChildGuard {
     vault: Arc<Mutex<Option<Child>>>,
     network: Arc<Mutex<Option<Child>>>,
     screen: Option<Child>,
+    #[cfg(target_os = "windows")]
+    _job: Option<WindowsJobGuard>,
 }
 
 impl ChildGuard {
@@ -1637,12 +2901,26 @@ fn recover_extra_pipe(args: &RoleArgs) -> io::Result<(File, File)> {
 pub fn run_launcher() -> io::Result<()> {
     let exe = env::current_exe()?;
 
+    // Ensure the isolated `vault/` directory exists with restrictive permissions
+    // before spawning `Network` and `Screen` so OS sandboxes lock it down immediately.
+    if let Some(vault_dir) = default_vault_dir() {
+        fs::create_dir_all(&vault_dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&vault_dir, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     let (s2v_r, s2v_w) = io::pipe()?;
     let (v2s_r, v2s_w) = io::pipe()?;
     let (n2v_r, n2v_w) = io::pipe()?;
     let (v2n_r, v2n_w) = io::pipe()?;
     let (l2s_r, mut l2s_w) = io::pipe()?;
     let (mut s2l_r, s2l_w) = io::pipe()?;
+
+    #[cfg(target_os = "windows")]
+    let job = WindowsJobGuard::create_kill_on_close();
 
     // Network process: stdin = v2n_r, stdout = n2v_w.
     let network_child = Command::new(&exe)
@@ -1651,12 +2929,24 @@ pub fn run_launcher() -> io::Result<()> {
         .stdout(Stdio::from(n2v_w))
         .stderr(Stdio::inherit())
         .spawn()?;
+    #[cfg(target_os = "windows")]
+    if let Some(ref j) = job {
+        j.assign_child(&network_child);
+    }
 
     // Vault process: stdin = s2v_r, stdout = v2s_w, extra pipe = (n2v_r, v2n_w).
     let vault_child = spawn_with_extra_pipe(&exe, "vault", s2v_r, v2s_w, n2v_r, v2n_w)?;
+    #[cfg(target_os = "windows")]
+    if let Some(ref j) = job {
+        j.assign_child(&vault_child);
+    }
 
     // Screen process: stdin = v2s_r, stdout = s2v_w, extra pipe = (l2s_r, s2l_w).
     let screen_child = spawn_with_extra_pipe(&exe, "screen", v2s_r, s2v_w, l2s_r, s2l_w)?;
+    #[cfg(target_os = "windows")]
+    if let Some(ref j) = job {
+        j.assign_child(&screen_child);
+    }
 
     let vault_slot = Arc::new(Mutex::new(Some(vault_child)));
     let network_slot = Arc::new(Mutex::new(Some(network_child)));
@@ -1664,6 +2954,8 @@ pub fn run_launcher() -> io::Result<()> {
         vault: Arc::clone(&vault_slot),
         network: Arc::clone(&network_slot),
         screen: Some(screen_child),
+        #[cfg(target_os = "windows")]
+        _job: job,
     };
 
     let (bus1_tx, _bus1_rx) = mpsc::channel(4);
@@ -1682,6 +2974,7 @@ pub fn run_launcher() -> io::Result<()> {
 
     let _ = guard.run_audit_once();
     forward_bus5_prompts(&mut bus5_rx, &mut l2s_w);
+    let mut last_audit = Instant::now();
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(16);
     thread::Builder::new()
@@ -1718,6 +3011,12 @@ pub fn run_launcher() -> io::Result<()> {
             }
         }
 
+        if !guard.is_lockout_active() && last_audit.elapsed() >= Duration::from_secs(2) {
+            let _ = guard.run_audit_once();
+            forward_bus5_prompts(&mut bus5_rx, &mut l2s_w);
+            last_audit = Instant::now();
+        }
+
         if let Some(ref mut screen) = guard_children.screen {
             if let Ok(Some(_)) = screen.try_wait() {
                 guard_children.screen = None;
@@ -1747,7 +3046,7 @@ fn forward_bus5_prompts(bus5_rx: &mut mpsc::Receiver<Bus5Message>, l2s_w: &mut i
 /// Bus 1 + Bus 2 — Isolated `Vault` child process entrypoint.
 pub fn run_vault_process(args: &RoleArgs) -> io::Result<()> {
     let vault_dir = default_vault_dir();
-    let _ = apply_role_sandbox(ProcessRole::Vault, vault_dir.as_deref());
+    apply_role_sandbox(ProcessRole::Vault, vault_dir.as_deref())?;
 
     let (mut net_r, mut net_w) = recover_extra_pipe(args)?;
     let store = LocalStore::open_default().ok();
@@ -1793,7 +3092,7 @@ pub fn run_vault_qubes_process(args: &RoleArgs, config: &Config) -> io::Result<(
         .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
 
     let vault_dir = default_vault_dir();
-    let _ = apply_role_sandbox(ProcessRole::Vault, vault_dir.as_deref());
+    apply_role_sandbox(ProcessRole::Vault, vault_dir.as_deref())?;
 
     let store = LocalStore::open_default().ok();
     let header_path = vault_dir.map(|d| d.join(VAULT_HEADER_FILENAME));
@@ -1814,9 +3113,13 @@ pub fn run_vault_qubes_process(args: &RoleArgs, config: &Config) -> io::Result<(
 /// Bus 3 + Bus 4 — Isolated `Network` child process entrypoint.
 /// Holds zero vault keys and cannot open `vault.bin` or `oort.sqlite`.
 pub fn run_network_process() -> io::Result<()> {
+    let transport_config = Config::config_path()
+        .and_then(|p| Config::load_from_path(&p).ok())
+        .unwrap_or_default()
+        .transport;
     let vault_dir = default_vault_dir();
-    let _ = apply_role_sandbox(ProcessRole::Network, vault_dir.as_deref());
-    run_network_loop(io::stdin(), io::stdout())
+    apply_role_sandbox(ProcessRole::Network, vault_dir.as_deref())?;
+    run_network_loop(io::stdin(), io::stdout(), transport_config)
 }
 
 /// Bus 3 + Bus 4 — Isolated `Network` entrypoint for Qubes OS `qrexec`.
@@ -1831,72 +3134,192 @@ pub fn run_network_qubes_process(args: &RoleArgs, config: &Config) -> io::Result
     let (reader, writer, _guard) = rpc.into_parts()?;
 
     let vault_dir = default_vault_dir();
-    let _ = apply_role_sandbox(ProcessRole::Network, vault_dir.as_deref());
-    run_network_loop(reader, writer)
+    apply_role_sandbox(ProcessRole::Network, vault_dir.as_deref())?;
+    run_network_loop(reader, writer, config.transport.clone())
 }
 
-fn run_network_loop<R: Read + Send + 'static, W: Write>(
+type VaultCallItem = (VaultRequest, oneshot::Sender<io::Result<VaultResponse>>);
+
+async fn vault_call(
+    tx: &mpsc::Sender<VaultCallItem>,
+    req: VaultRequest,
+) -> io::Result<VaultResponse> {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    tx.send((req, reply_tx))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "vault pipe worker stopped"))?;
+    reply_rx
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "vault pipe worker dropped"))?
+}
+
+fn is_pipe_closed(err: &io::Error) -> bool {
+    matches!(
+        err.kind(),
+        io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+    )
+}
+
+fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
     mut reader: R,
     mut writer: W,
+    transport_config: TransportConfig,
 ) -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
 
     rt.block_on(async move {
-        let (bus2_tx, mut bus2_rx) = mpsc::channel(64);
-        let (bus3_tx, mut bus3_rx) = mpsc::channel(64);
-        let mut sync = SyncEngine::new(bus2_tx, bus3_tx);
-        let _ = unix_now_secs();
-
-        // Keep Bus 3/4 alive while the Vault pipe stays open; exit cleanly on EOF.
-        let (eof_tx, mut eof_rx) = mpsc::channel::<()>(1);
+        // Dedicated blocking pipe worker so synchronous OS pipe I/O never stalls Tokio.
+        let (vault_tx, mut vault_rx) = mpsc::channel::<VaultCallItem>(32);
         thread::Builder::new()
-            .name("oortnetpipe".to_owned())
+            .name("oortnetvault".to_owned())
             .spawn(move || {
-                while let Ok(Some(_raw)) = read_frame(&mut reader) {
-                    // Vault responses are consumed synchronously when requests are sent.
+                while let Some((req, reply_tx)) = vault_rx.blocking_recv() {
+                    let result = (|| -> io::Result<VaultResponse> {
+                        let encoded = req.encode()?;
+                        write_frame(&mut writer, &encoded)?;
+                        let raw = read_frame(&mut reader)?.ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::UnexpectedEof, "vault pipe closed")
+                        })?;
+                        VaultResponse::decode(&raw)
+                    })();
+                    let closed = result.as_ref().err().is_some_and(is_pipe_closed);
+                    let _ = reply_tx.send(result);
+                    if closed {
+                        break;
+                    }
                 }
-                let _ = eof_tx.blocking_send(());
             })
             .ok();
 
+        let (bus2_tx, mut bus2_rx) = mpsc::channel(64);
+        let (bus3_tx, mut bus3_rx) = mpsc::channel(64);
+        let (bus4_tx, mut bus4_rx) = mpsc::channel(64);
+        let mut sync = SyncEngine::new(bus2_tx, bus3_tx);
+
+        let accept_task = match TransportRouter::new(transport_config, "oortnet", bus4_tx) {
+            Ok(mut router) => {
+                let accept = router.spawn_inbound_accept_loop();
+                tokio::spawn(async move {
+                    let _ = router.run(bus3_rx).await;
+                });
+                Some(accept)
+            }
+            Err(err) => {
+                eprintln!("oort network transport init error: {err}");
+                tokio::spawn(async move {
+                    while bus3_rx.recv().await.is_some() {}
+                });
+                None
+            }
+        };
+
+        let mut local_signing_pk: Option<[u8; 32]> = None;
+        let mut seen_outbox: HashSet<([u8; 32], String)> = HashSet::new();
+
+        let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
+        poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut digest_tick = tokio::time::interval(Duration::from_secs(30));
+        digest_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
         loop {
             tokio::select! {
-                _ = eof_rx.recv() => break,
+                Some(bus4_msg) = bus4_rx.recv() => {
+                    let _ = sync.handle_bus_message(bus4_msg).await;
+                }
                 Some(bus2_msg) = bus2_rx.recv() => {
-                    if let crate::bus::Bus2Message::UpdateDeliveryStatus {
-                        msg_id,
-                        destination,
-                        status,
-                        increment_attempts,
-                        updated_at,
-                    } = bus2_msg
-                    {
-                        if let Ok(encoded) = (VaultRequest::UpdateDeliveryStatus {
+                    let req = match bus2_msg {
+                        Bus2Message::StoreMessage(rec) => Some(VaultRequest::StoreInboundCiphertext {
+                            msg_id: rec.msg_id,
+                            conversation_id: rec.conversation_id,
+                            nonce: rec.nonce,
+                            ciphertext: rec.ciphertext,
+                            timestamp: rec.timestamp,
+                        }),
+                        Bus2Message::UpdateDeliveryStatus {
                             msg_id,
                             destination,
                             status,
                             increment_attempts,
                             updated_at,
-                        })
-                        .encode()
-                        {
-                            let _ = write_frame(&mut writer, &encoded);
-                        }
+                        } => Some(VaultRequest::UpdateDeliveryStatus {
+                            msg_id,
+                            destination,
+                            status,
+                            increment_attempts,
+                            updated_at,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(req) = req
+                        && let Err(err) = vault_call(&vault_tx, req).await
+                        && is_pipe_closed(&err)
+                    {
+                        break;
                     }
                 }
-                Some(_bus3_msg) = bus3_rx.recv() => {
-                    // Managed by TransportDriver once a session is explicitly started.
-                }
-                _ = tokio::time::sleep(Duration::from_secs(30)) => {
-                    let _ = sync.handle_bus_message(Bus4Message::RequestDigestSync).await;
-                    let _ = TransportEvent::SessionReady {
-                        local_destination: String::new(),
+                _ = poll_tick.tick() => {
+                    let unlocked = match vault_call(&vault_tx, VaultRequest::Status).await {
+                        Ok(VaultResponse::Status {
+                            unlocked,
+                            signing_public,
+                            ..
+                        }) => {
+                            if let Some(pk) = signing_public {
+                                local_signing_pk = Some(pk);
+                                sync.set_local_signing_public(pk);
+                            } else {
+                                local_signing_pk = None;
+                            }
+                            unlocked
+                        }
+                        Ok(_) => false,
+                        Err(err) if is_pipe_closed(&err) => break,
+                        Err(_) => false,
                     };
-                    let _ = std::any::type_name::<dyn TransportDriver>();
+
+                    if !unlocked {
+                        seen_outbox.clear();
+                        continue;
+                    }
+
+                    if let Some(local_pk) = local_signing_pk {
+                        match vault_call(&vault_tx, VaultRequest::GetAuthorizedPeers).await {
+                            Ok(VaultResponse::AuthorizedPeers(peers)) => {
+                                for peer in peers {
+                                    let conv_id = dm_conversation_id(&local_pk, &peer.signing_public);
+                                    sync.set_conversation_peers(conv_id, vec![peer]);
+                                }
+                            }
+                            Err(err) if is_pipe_closed(&err) => break,
+                            _ => {}
+                        }
+                    }
+
+                    match vault_call(&vault_tx, VaultRequest::ListPendingOutbox).await {
+                        Ok(VaultResponse::PendingOutbox(entries)) => {
+                            let new_entries: Vec<PendingOutboxEntry> = entries
+                                .into_iter()
+                                .filter(|e| seen_outbox.insert((e.msg_id, e.destination.clone())))
+                                .collect();
+                            if !new_entries.is_empty() {
+                                sync.restore_pending_outbox(new_entries);
+                            }
+                            let _ = sync.poll_due_retries(unix_now_secs() as i64).await;
+                        }
+                        Err(err) if is_pipe_closed(&err) => break,
+                        _ => {}
+                    }
+                }
+                _ = digest_tick.tick() => {
+                    let _ = sync.handle_bus_message(Bus4Message::RequestDigestSync).await;
                 }
             }
+        }
+
+        if let Some(task) = accept_task {
+            task.abort();
         }
     });
 
@@ -1925,7 +3348,7 @@ impl ScreenBridge {
     pub fn init(args: &RoleArgs) -> io::Result<Self> {
         let (launcher_rx_file, launcher_tx_file) = recover_extra_pipe(args)?;
         let vault_dir = default_vault_dir();
-        let _ = apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref());
+        apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref())?;
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
         let mut reader = launcher_rx_file;
@@ -1965,7 +3388,7 @@ impl ScreenBridge {
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
 
         let vault_dir = default_vault_dir();
-        let _ = apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref());
+        apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref())?;
 
         let (bus1_tx, _bus1_rx) = mpsc::channel(4);
         let (bus2_tx, _bus2_rx) = mpsc::channel(4);
@@ -2469,9 +3892,18 @@ mod tests {
             VaultCaller::Network,
             VaultRequest::ListMessageDigests {
                 conversation_id: "dm-ab".to_owned(),
+                offset: 0,
+                limit: 512,
             },
         );
-        assert_eq!(digests, VaultResponse::Digests(vec![msg_id]));
+        assert_eq!(
+            digests,
+            VaultResponse::Digests {
+                digests: vec![msg_id],
+                total: 1,
+                has_more: false,
+            }
+        );
 
         for forbidden in [
             VaultRequest::UnlockVault {
@@ -2507,12 +3939,350 @@ mod tests {
                 x25519_public: bob_x,
                 route_override: None,
             },
+            member_binding_sig: [0x55; 64],
             added_at: 1_700_000_050,
         };
         assert_eq!(
             VaultRequest::decode(&req.encode().expect("enc")).expect("dec"),
             req
         );
+    }
+
+    #[test]
+    fn create_vault_refuses_overwrite_and_returns_totp_secret_once() {
+        let unique = format!("oorttestvault{}{}", std::process::id(), unix_now_secs());
+        let dir = env::temp_dir().join(unique);
+        let header_path = dir.join(VAULT_HEADER_FILENAME);
+        let mut svc = VaultService::new(test_tarpit(), None, Some(header_path.clone()));
+
+        let (create_resp, _) = svc.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::CreateVault {
+                passphrase: b"correct-horse".to_vec(),
+                keyfile: None,
+                enable_totp: true,
+            },
+        );
+        let totp_secret = match create_resp {
+            VaultResponse::VaultIdentity {
+                totp_enabled: true,
+                totp_setup_secret: Some(secret),
+                ..
+            } => secret,
+            other => panic!("expected VaultIdentity with totp_setup_secret, got {other:?}"),
+        };
+        let original_bytes = fs::read(&header_path).expect("vault header written");
+
+        // Second CreateVault must fail closed without overwriting vault.bin.
+        let (overwrite_resp, _) = svc.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::CreateVault {
+                passphrase: b"other-pass".to_vec(),
+                keyfile: None,
+                enable_totp: false,
+            },
+        );
+        assert!(matches!(overwrite_resp, VaultResponse::Error(_)));
+        assert_eq!(fs::read(&header_path).expect("read after"), original_bytes);
+
+        // Lock and unlock using the setup secret's matching TOTP code; secret is NOT returned again.
+        let (lock_resp, _) = svc.handle_request(VaultCaller::Screen, VaultRequest::LockVault);
+        assert_eq!(lock_resp, VaultResponse::Ok);
+
+        let unix_secs = 1_700_000_000u64;
+        let step = unix_secs / 30;
+        let mac = blake3::keyed_hash(&totp_secret, &step.to_be_bytes());
+        let b = mac.as_bytes();
+        let off = (b[31] & 0x0F) as usize;
+        let code = (u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]) & 0x7FFF_FFFF)
+            % 1_000_000;
+
+        let (unlock_resp, _) = svc.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::UnlockVault {
+                passphrase: b"correct-horse".to_vec(),
+                keyfile: None,
+                totp_code: Some(code),
+                unix_secs,
+            },
+        );
+        assert!(matches!(
+            unlock_resp,
+            VaultResponse::VaultIdentity {
+                totp_enabled: true,
+                totp_setup_secret: None,
+                ..
+            }
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_message_digests_paginates_past_512_without_closing_pipe() {
+        let store = LocalStore::open_in_memory().expect("in-memory db");
+        for i in 0u32..600 {
+            let mut msg_id = [0u8; 32];
+            msg_id[..4].copy_from_slice(&i.to_be_bytes());
+            store
+                .insert_message(&MessageRecord {
+                    msg_id,
+                    conversation_id: "grp-big".to_owned(),
+                    nonce: [0x11; 12],
+                    ciphertext: vec![0xAA, 0xBB],
+                    timestamp: 1_700_000_000 + i64::from(i),
+                    status: DeliveryStatus::Delivered,
+                })
+                .expect("insert msg");
+        }
+
+        let service = Arc::new(Mutex::new(VaultService::new(
+            test_tarpit(),
+            Some(store),
+            None,
+        )));
+        let (mut c2s_r, mut c2s_w) = io::pipe().expect("c2s pipe");
+        let (mut s2c_r, mut s2c_w) = io::pipe().expect("s2c pipe");
+
+        let server_svc = Arc::clone(&service);
+        let server = thread::spawn(move || {
+            serve_vault_pipe(&server_svc, VaultCaller::Network, &mut c2s_r, &mut s2c_w)
+                .expect("serve pipe");
+        });
+
+        let send = |w: &mut io::PipeWriter, r: &mut io::PipeReader, req: VaultRequest| {
+            let enc = req.encode().expect("encode req");
+            write_frame(w, &enc).expect("write req");
+            let raw = read_frame(r).expect("read resp").expect("non-eof");
+            VaultResponse::decode(&raw).expect("decode resp")
+        };
+
+        let page1 = send(
+            &mut c2s_w,
+            &mut s2c_r,
+            VaultRequest::ListMessageDigests {
+                conversation_id: "grp-big".to_owned(),
+                offset: 0,
+                limit: 512,
+            },
+        );
+        match page1 {
+            VaultResponse::Digests {
+                digests,
+                total,
+                has_more,
+            } => {
+                assert_eq!(digests.len(), 512);
+                assert_eq!(total, 600);
+                assert!(has_more);
+            }
+            other => panic!("unexpected page1: {other:?}"),
+        }
+
+        let page2 = send(
+            &mut c2s_w,
+            &mut s2c_r,
+            VaultRequest::ListMessageDigests {
+                conversation_id: "grp-big".to_owned(),
+                offset: 512,
+                limit: 512,
+            },
+        );
+        match page2 {
+            VaultResponse::Digests {
+                digests,
+                total,
+                has_more,
+            } => {
+                assert_eq!(digests.len(), 88);
+                assert_eq!(total, 600);
+                assert!(!has_more);
+            }
+            other => panic!("unexpected page2: {other:?}"),
+        }
+
+        // Pipe must remain healthy for subsequent requests.
+        let status = send(&mut c2s_w, &mut s2c_r, VaultRequest::Status);
+        assert!(matches!(status, VaultResponse::Status { .. }));
+
+        drop(c2s_w);
+        server.join().expect("server thread join");
+    }
+
+    #[test]
+    fn send_direct_message_persists_ratchet_readable_history_and_encrypted_outbox() {
+        let alice_store = LocalStore::open_in_memory().expect("alice db");
+        let bob_store = LocalStore::open_in_memory().expect("bob db");
+        let mut alice = VaultService::new(test_tarpit(), Some(alice_store), None);
+        let mut bob = VaultService::new(test_tarpit(), Some(bob_store), None);
+
+        let (alice_sig, alice_x) = match alice
+            .handle_request(
+                VaultCaller::Screen,
+                VaultRequest::CreateVault {
+                    passphrase: b"alice-pw".to_vec(),
+                    keyfile: None,
+                    enable_totp: false,
+                },
+            )
+            .0
+        {
+            VaultResponse::VaultIdentity {
+                signing_public,
+                x25519_public,
+                ..
+            } => (signing_public, x25519_public),
+            other => panic!("unexpected alice create: {other:?}"),
+        };
+
+        let (bob_sig, bob_x) = match bob
+            .handle_request(
+                VaultCaller::Screen,
+                VaultRequest::CreateVault {
+                    passphrase: b"bob-pw".to_vec(),
+                    keyfile: None,
+                    enable_totp: false,
+                },
+            )
+            .0
+        {
+            VaultResponse::VaultIdentity {
+                signing_public,
+                x25519_public,
+                ..
+            } => (signing_public, x25519_public),
+            other => panic!("unexpected bob create: {other:?}"),
+        };
+
+        let conv_id = dm_conversation_id(&alice_sig, &bob_sig);
+        let bob_peer = PeerIdentity {
+            signing_public: bob_sig,
+            x25519_public: bob_x,
+        };
+        let alice_peer = PeerIdentity {
+            signing_public: alice_sig,
+            x25519_public: alice_x,
+        };
+
+        let (r1, _) = alice.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::SendDirectMessage {
+                peer_id: "bob".to_owned(),
+                peer: bob_peer,
+                destination: "bob.b32.i2p".to_owned(),
+                route_override: None,
+                conversation_id: conv_id.clone(),
+                timestamp: 1_700_000_001,
+                plaintext: b"first secret".to_vec(),
+            },
+        );
+        assert!(matches!(r1, VaultResponse::MessageSaved { .. }));
+
+        // Lock and unlock Alice: persisted ratchet must advance cleanly without reusing keys.
+        alice.handle_request(VaultCaller::Screen, VaultRequest::LockVault);
+        let (u, _) = alice.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::UnlockVault {
+                passphrase: b"alice-pw".to_vec(),
+                keyfile: None,
+                totp_code: None,
+                unix_secs: 1_700_000_002,
+            },
+        );
+        assert!(matches!(u, VaultResponse::VaultIdentity { .. }));
+
+        let (r2, _) = alice.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::SendDirectMessage {
+                peer_id: "bob".to_owned(),
+                peer: bob_peer,
+                destination: "bob.b32.i2p".to_owned(),
+                route_override: None,
+                conversation_id: conv_id.clone(),
+                timestamp: 1_700_000_003,
+                plaintext: b"second secret".to_vec(),
+            },
+        );
+        assert!(matches!(r2, VaultResponse::MessageSaved { .. }));
+
+        // Raw SQLite outbox rows must not leak plaintext .b32.i2p destinations.
+        let raw_outbox = alice
+            .store
+            .as_ref()
+            .expect("alice store")
+            .list_pending_outbox()
+            .expect("raw outbox");
+        assert_eq!(raw_outbox.len(), 2);
+        for row in &raw_outbox {
+            assert!(
+                !row.dest_ciphertext
+                    .windows(b"bob.b32.i2p".len())
+                    .any(|w| w == b"bob.b32.i2p")
+            );
+            assert_ne!(row.destination_tag, fallback_outbox_tag("bob.b32.i2p"));
+        }
+
+        // Network receives decrypted outbox destinations over the allowlisted request.
+        let (outbox_resp, _) =
+            alice.handle_request(VaultCaller::Network, VaultRequest::ListPendingOutbox);
+        let entries = match outbox_resp {
+            VaultResponse::PendingOutbox(e) => e,
+            other => panic!("expected PendingOutbox, got {other:?}"),
+        };
+        assert_eq!(entries.len(), 2);
+        let mut nonces = Vec::new();
+        let expected_bodies = ["first secret", "second secret"];
+        for (entry, expected) in entries.iter().zip(expected_bodies.iter()) {
+            assert_eq!(entry.destination, "bob.b32.i2p");
+            match SyncWirePacket::decode(&entry.packet_blob).expect("wire decode") {
+                SyncWirePacket::EncryptedMessage {
+                    conversation_id,
+                    timestamp,
+                    nonce,
+                    ciphertext,
+                } => {
+                    nonces.push(nonce);
+                    let (opened, _) = bob.handle_request(
+                        VaultCaller::Screen,
+                        VaultRequest::RatchetDecrypt {
+                            peer_id: "alice".to_owned(),
+                            peer: alice_peer,
+                            conversation_id,
+                            timestamp,
+                            nonce,
+                            ciphertext,
+                        },
+                    );
+                    assert_eq!(
+                        opened,
+                        VaultResponse::Plaintext(expected.as_bytes().to_vec())
+                    );
+                }
+                other => panic!("unexpected wire packet: {other:?}"),
+            }
+        }
+        assert_ne!(nonces[0], nonces[1]);
+
+        // Alice's local message history remains readable after lock/unlock.
+        let (hist, _) = alice.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::ListMessages {
+                conversation_id: conv_id,
+                peer_id: Some("bob".to_owned()),
+                peer: Some(bob_peer),
+                limit: 50,
+            },
+        );
+        match hist {
+            VaultResponse::Messages(msgs) => {
+                assert_eq!(msgs.len(), 2);
+                assert_eq!(msgs[0].body, "first secret");
+                assert!(msgs[0].outgoing);
+                assert_eq!(msgs[1].body, "second secret");
+                assert!(msgs[1].outgoing);
+            }
+            other => panic!("expected Messages, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2527,7 +4297,8 @@ mod tests {
         let net = build_macos_seatbelt_profile(ProcessRole::Network, Some(dir)).unwrap();
         assert!(net.contains("deny file-read-data"));
         assert!(net.contains("\\\"vault\\\"\\\\data"));
-        assert!(net.contains("127.0.0.1:*"));
+        assert!(net.contains("localhost:*"));
+        assert!(!net.contains("127.0.0.1:*"));
 
         let screen = build_macos_seatbelt_profile(ProcessRole::Screen, Some(dir)).unwrap();
         assert!(screen.contains("(deny network-outbound)"));

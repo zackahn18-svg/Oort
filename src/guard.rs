@@ -278,13 +278,20 @@ impl GuardSupervisor {
     }
 
     fn terminate_vault_and_confirm(&mut self) -> bool {
-        let proc_killed = self.vault_process_killer.as_mut().is_some_and(|k| k());
-        let kill_confirmed = self
-            .vault_kill_switch
-            .as_ref()
-            .is_some_and(VaultKillSwitch::terminate);
-        let bus1_delivered = self.bus1_tx.try_send(Bus1Message::Shutdown).is_ok();
-        if proc_killed || kill_confirmed || bus1_delivered {
+        if let Some(ref mut killer) = self.vault_process_killer {
+            if killer() {
+                self.keys_wiped_confirmed = true;
+            }
+            return self.keys_wiped_confirmed;
+        }
+        if let Some(ref kill_switch) = self.vault_kill_switch {
+            let _ = self.bus1_tx.try_send(Bus1Message::Shutdown);
+            if kill_switch.terminate() {
+                self.keys_wiped_confirmed = true;
+            }
+            return self.keys_wiped_confirmed;
+        }
+        if self.bus1_tx.try_send(Bus1Message::Shutdown).is_ok() {
             self.keys_wiped_confirmed = true;
         }
         self.keys_wiped_confirmed
@@ -419,7 +426,11 @@ pub fn default_local_wipe_targets() -> Vec<PathBuf> {
         paths.push(db_path);
     }
     if let Some(dirs) = ProjectDirs::from("org", "oort", "oort") {
-        paths.push(dirs.data_local_dir().join(VAULT_HEADER_FILENAME));
+        paths.push(
+            dirs.data_local_dir()
+                .join("vault")
+                .join(VAULT_HEADER_FILENAME),
+        );
     }
     if let Some(cfg_path) = Config::config_path() {
         paths.push(cfg_path);
@@ -715,6 +726,30 @@ mod tests {
         assert!(!guard_fail.keys_wiped_confirmed());
         assert!(matches!(
             bus5_rx2.try_recv().ok(),
+            Some(Bus5Message::ShowTamperPrompt {
+                keys_wiped: false,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn process_killer_failure_does_not_claim_wipe_even_when_bus1_channel_is_open() {
+        let (bus1_tx, _bus1_rx_unread) = mpsc::channel(4);
+        let (bus2_tx, _bus2_rx) = mpsc::channel(4);
+        let (bus3_tx, _bus3_rx) = mpsc::channel(4);
+        let (bus5_tx, mut bus5_rx) = mpsc::channel(4);
+
+        let mut guard = GuardSupervisor::new(bus1_tx, bus2_tx, bus3_tx, bus5_tx)
+            .with_vault_process_killer(|| false);
+        guard
+            .handle_bus_message_now(Bus0Message::IntegrityAlert {
+                detail: "kill failed with unread bus1".to_owned(),
+            })
+            .expect("alert handled");
+        assert!(!guard.keys_wiped_confirmed());
+        assert!(matches!(
+            bus5_rx.try_recv().ok(),
             Some(Bus5Message::ShowTamperPrompt {
                 keys_wiped: false,
                 ..
