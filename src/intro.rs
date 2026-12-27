@@ -2,7 +2,7 @@
 
 use crate::engine::{
     EnginePaintCallback, EngineVertex, FoliageInstance, MAT_BARK, MAT_CANOPY, MAT_EMISSIVE_FLAME,
-    MAT_EMISSIVE_WINDOW, MAT_TERRAIN, MAT_THATCH, MAT_TIMBER, MangroveRenderEngine, ScenePackage,
+    MAT_EMISSIVE_WINDOW, MAT_FIREFLY, MAT_TERRAIN, MAT_THATCH, MAT_TIMBER, MangroveRenderEngine, ScenePackage,
     SceneUniforms, WaterVertex,
 };
 use crate::lang::Language;
@@ -176,10 +176,10 @@ fn build_frame_uniforms(
     let ease = progress * progress * (3.0 - 2.0 * progress);
     let pos = Vec3::new(
         -1.6 + ease * 2.25,
-        2.75 - ease * 0.35 + (progress * std::f32::consts::PI).sin() * 0.14,
+        1.55 + ease * 0.87 + (progress * std::f32::consts::PI).sin() * 0.14,
         10.4 - ease * 11.6,
     );
-    let target = Vec3::new(2.85 + ease * 0.40, 2.15 + ease * 0.16, -13.0);
+    let target = Vec3::new(0.8 + ease * 2.55, 3.05 + ease * 0.22, -13.0);
 
     let t = elapsed * intensity;
     let f1 = 1.0 + 0.17 * (t * 9.3).sin() + 0.09 * (t * 17.1).cos();
@@ -938,6 +938,46 @@ pub fn build_high_poly_mangrove_scene() -> ScenePackage {
         MAT_TIMBER,
     );
 
+    // Individually bent reed bundles soften the stepped roof silhouette.
+    for side in [-1.0_f32, 1.0] {
+        for i in 0..86 {
+            let z = hz - 2.95 + 0.069 * i as f32;
+            let overhang = 3.04 + 0.19 * rng.next_f32();
+            let tone = lerp3(thatch_dark, thatch_mid, rng.next_f32());
+            world.add_tube(&[
+                Vec3::new(hx, deck_y + 4.26, z),
+                Vec3::new(hx + side * 1.55, deck_y + 3.62, z),
+                Vec3::new(hx + side * 2.85, deck_y + 2.81, z),
+                Vec3::new(hx + side * overhang, deck_y + 2.35, z),
+            ], &[0.085,0.095,0.09,0.034], 6, tone, thatch_mid, MAT_THATCH);
+        }
+    }
+
+    // A sagging braided cord with amber paper lanterns across the veranda.
+    let cord = |u: f32| Vec3::new(hx + 4.6 * (u - 0.5),
+        deck_y + 2.32 - 0.29 * (std::f32::consts::TAU * u).sin().abs(), hz + 2.31);
+    for i in 0..40 {
+        let a = cord(i as f32 / 40.0);
+        let b = cord((i+1) as f32 / 40.0);
+        world.add_tube(&[a,b], &[0.014,0.014], 5, timber_dark, timber_mid, MAT_TIMBER);
+        if i % 5 == 0 && i != 20 {
+            let down = |dy: f32| a - Vec3::Y * dy;
+            world.add_tube(&[a,down(0.09),down(0.19),down(0.28)],
+                &[0.038,0.094,0.094,0.045], 10, [0.85,0.25,0.05], [1.0,0.58,0.14], MAT_EMISSIVE_WINDOW);
+            world.add_box(down(0.29).to_array(), [0.05,0.018,0.05], timber_dark, MAT_TIMBER);
+        }
+    }
+
+    // Depth, parallax and reflection come from the same world-space geometry.
+    for i in 0..76 {
+        let z = -11.0 + rng.next_f32() * 17.0;
+        let side = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let x = river_center_x(z) + side * (1.1 + rng.next_f32() * 2.7);
+        let y = 0.25 + rng.next_f32() * 2.4;
+        let r = 0.009 + 0.012 * rng.next_f32();
+        world.add_box([x,y,z], [r;3], [1.0,0.9,rng.next_f32()], MAT_FIREFLY);
+    }
+
     // Warm glowing HDR emissive windows, doorway, mullions, and porch lantern.
     world.add_box(
         [hx - 0.92, wall_y + 0.08, hz + 1.46],
@@ -1143,13 +1183,13 @@ mod tests {
                 .all(|&i| (i as usize) < pkg.card_vertices.len())
         );
 
-        let mut mat_seen = [false; 7];
+        let mut mat_seen = [false; 8];
         for v in &pkg.world_vertices {
             assert!(v.pos.iter().all(|c| c.is_finite()));
             assert!(v.normal.iter().all(|c| c.is_finite()));
             assert!(v.uv.iter().all(|c| c.is_finite()));
             assert!(v.color.iter().all(|c| c.is_finite()));
-            let idx = (v.material.round() as usize).min(6);
+            let idx = (v.material.round() as usize).min(7);
             mat_seen[idx] = true;
         }
         assert!(
