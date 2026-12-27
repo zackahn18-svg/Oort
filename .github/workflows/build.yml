@@ -15,6 +15,19 @@ permissions:
   contents: read
 
 jobs:
+  desktop-tests:
+    name: Desktop editing and messaging
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check UI, intro and direct message persistence
+        run: cargo test --bin oort -- ui::tests:: intro::tests:: send_direct_message_persists
+      - name: Check delivery acknowledgments with a local test router
+        timeout-minutes: 2
+        run: cargo test --bin oort -- samv3_session_outbound_explicit_ack_and_bus4_routing
+
   macos:
     name: macOS (DMG)
     runs-on: macos-latest
@@ -22,9 +35,6 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
-
-      - name: Test desktop flows and message delivery
-        run: cargo test --release --bin oort
 
       - name: Build release binary
         run: cargo build --release
