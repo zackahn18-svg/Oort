@@ -2201,9 +2201,10 @@ mod tests {
         let key = |key, modifiers| Event::Key {
             key, physical_key: None, pressed: true, repeat: false, modifiers,
         };
-        let mut frame = |events, modifiers| {
+        let mut frame = |mut events: Vec<Event>, modifiers| {
             let mut send = false;
-            let input = egui::RawInput { events, modifiers, ..Default::default() };
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            let input = egui::RawInput { events, ..Default::default() };
             let output = ctx.run_ui(input, |ui| {
                 send |= chat.composer(ui, Language::En, "fern", 360.0).1;
             });
