@@ -2048,7 +2048,8 @@ impl ChatUi {
             egui::CentralPanel::default().show(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(64.0);
-                    ui.heading("Waiting for your friend to confirm");
+                    ui.heading(if self.connected { "Waiting for your friend to confirm" } else { "Your request is queued offline" });
+                    if !self.connected && ui.button("Connection help").clicked() { self.open_connection_help(); }
                     ui.label("Keep Oort and i2pd running on both Macs. Oort will retry for up to 24 hours.");
                     ui.label("If you’re still waiting tomorrow, open the invitation again.");
                 });
@@ -2674,11 +2675,12 @@ mod tests {
                     screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1024.0,672.0))),
                     ..Default::default()
                 };
-                let output = ctx.run_ui(input,|ui| {
+                let mut output = ctx.run_ui(input,|ui| {
                     chat.render_sidebar(ui,Language::En,0.0,0.0,&bridge);
                     chat.render_chat_area(ui,Language::En,0.0,0.0,&bridge);
                 });
                 text.clear();
+                output.textures_delta.clear();
                 for item in output.shapes {
                     if let egui::Shape::Text(t) = item.shape {
                         text.push_str(t.galley.text());
