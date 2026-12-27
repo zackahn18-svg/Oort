@@ -410,6 +410,11 @@ struct TamperModalState {
 /// Bus 5 — Presentation & Motion state.
 /// Isolated from cryptography (Bus 1), database handles (Bus 2), and networking (Bus 3).
 pub struct ChatUi {
+    connected: bool,
+    sam_address: String,
+    connection_help: bool,
+    setup_copied: bool,
+    show_requests: bool,
     requests: Vec<(String,String)>,
     link_notice: Option<String>,
     link_review: Option<(String,bool)>,
@@ -452,6 +457,7 @@ pub struct ChatUi {
 impl Default for ChatUi {
     fn default() -> Self {
         Self {
+            connected: false, sam_address: String::new(), connection_help: false, setup_copied: false, show_requests: false,
             requests: Vec::new(), link_notice: None, link_review: None, link_error: None, link_poll: None, waiting_for: Vec::new(),
             profile_active: false,
             remember_name: false,
@@ -657,13 +663,16 @@ impl ChatUi {
             self.refresh_local_destination(bridge);
         }
 
+        self.sam_address.clone_from(&config.transport.sam_address);
         let lang = config.language;
         if !self.has_pending_tamper_modal() {
             if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
                 if self.link_review.is_none() && self.link_poll.is_none_or(|p| p.elapsed() >= Duration::from_secs(3)) {
                     self.link_poll = Some(Instant::now());
-                    if let Ok(VaultResponse::LinkStatus { requests, waiting }) =
+                    self.connected = false;
+                    if let Ok(VaultResponse::LinkStatus { connected, requests, waiting }) =
                         bridge.vault_request(VaultRequest::Links(LinkAction::Status)) {
+                        self.connected = connected;
                         self.waiting_for = waiting;
                         self.requests = requests.into_iter().filter_map(|uri| {
                             let inv = crate::ipc::links::parse(&uri).ok()?;
@@ -877,6 +886,9 @@ impl ChatUi {
         self.link_error = None;
         self.link_poll = None;
         self.waiting_for.clear();
+        self.connected = false;
+        self.connection_help = false;
+        self.show_requests = false;
         self.requests.clear();
         self.link_notice = None;
         self.copied_notice = None;
@@ -987,10 +999,16 @@ impl ChatUi {
     }
 
     fn requests_panel(&mut self, ui: &mut egui::Ui, lang: Language) {
-        if self.requests.is_empty() { return; }
+        if self.requests.is_empty() {
+            ui.add_space(8.0);
+            ui.strong("No new requests");
+            ui.label("When someone accepts your link, you can review their name here.");
+            if !self.connected { ui.small("Connect to receive new requests."); }
+            return;
+        }
         ui.add_space(8.0);
         ui.label(egui::RichText::new(format!("{}  {}",words(lang,"Requests","Solicitudes","好友请求"),self.requests.len())).strong());
-        egui::ScrollArea::vertical().id_salt("requests").max_height(94.0).auto_shrink([false,true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("requests").max_height((ui.available_height()-166.0).max(50.0)).auto_shrink([false,true]).show(ui, |ui| {
             for (uri,name) in &self.requests {
                 let label = format!("{}   ·   {}",name,words(lang,"Review","Revisar","查看"));
                 if ui.add_sized([ui.available_width(),40.0],egui::Button::new(label).truncate()
@@ -1021,25 +1039,46 @@ impl ChatUi {
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(WEATHERED_SANDSTONE)
+                    .fill(WARM_CREAM)
                     .inner_margin(egui::Margin::symmetric(14, 16)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     avatar(ui, &self.my_nickname);
                     ui.vertical(|ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(&self.my_nickname).size(17.0).strong()).truncate());
-                        ui.small("Oort 0.2  ·  Friends");
+                        ui.add(egui::Label::new(egui::RichText::new(&self.my_nickname).size(18.0).strong()).truncate());
+                        ui.small("Oort 0.3");
                     });
                 });
-                ui.add_space(14.0);
+                ui.add_space(10.0);
+                let status = if self.connected { "●  I2P session active" } else { "●  Offline  ·  Connection help" };
+                if ui.add_sized([ui.available_width(),30.0],egui::Button::new(
+                    egui::RichText::new(status).color(CHARCOAL_SLATE))
+                    .fill(if self.connected { WEATHERED_SANDSTONE } else { egui::Color32::from_rgb(255,225,186) })
+                    .corner_radius(14)).clicked() {
+                    self.open_connection_help();
+                }
+                ui.add_space(8.0);
                 self.invite_actions(ui,lang,bridge);
-                self.requests_panel(ui,lang);
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new(format!("{}  {}",lang.text(TextKey::ContactsHeading),self.peers.len()))
-                    .size(16.0).strong().color(CHARCOAL_SLATE));
-                ui.add_space(5.0);
-                self.friend_list(ui,lang);
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let w = (ui.available_width()-ui.spacing().item_spacing.x)*0.5;
+                    for (requests,label) in [(false,format!("Friends  {}",self.peers.len())),
+                        (true,format!("Requests  {}",self.requests.len()))] {
+                        let selected = requests == self.show_requests;
+                        let fill = if selected { MUTED_CLAY_OCHRE } else if requests && !self.requests.is_empty() {
+                            egui::Color32::from_rgb(255,214,153)
+                        } else { WEATHERED_SANDSTONE };
+                        if ui.add_sized([w,36.0],egui::Button::new(egui::RichText::new(label)
+                            .color(if selected { WARM_CREAM } else { CHARCOAL_SLATE })).fill(fill).corner_radius(12)).clicked() {
+                            self.show_requests = requests;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                if self.show_requests { self.requests_panel(ui,lang); }
+                else { self.friend_list(ui,lang); }
+
 
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
@@ -1124,6 +1163,7 @@ impl ChatUi {
 
         if ui.add(button).clicked() {
             self.active_view = target;
+            self.connection_help = false;
             self.show_add_peer = false;
         }
     }
@@ -1439,6 +1479,8 @@ impl ChatUi {
     }
 
     fn switch_chat(&mut self, idx: usize) {
+        self.connection_help = false;
+        self.show_requests = false;
         if self.selected_peer != Some(idx) {
             if let Some(old) = self.selected_peer.and_then(|i| self.peers.get(i)) {
                 self.drafts.insert(old.id.clone(),std::mem::take(&mut self.draft));
@@ -1652,6 +1694,58 @@ impl ChatUi {
         }
     }
 
+    fn open_connection_help(&mut self) {
+        self.active_view = ActiveView::Chat;
+        self.show_add_peer = false;
+        self.connection_help = true;
+        self.setup_copied = false;
+    }
+
+    fn connection_card(&mut self, ui: &mut egui::Ui, lang: Language, bridge: &ScreenBridge, intensity:f32) {
+        egui::CentralPanel::default().frame(egui::Frame::NONE.fill(OCHRE_STONE).inner_margin(22))
+            .show(ui,|ui| {
+                if ui.button("Back to chats").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.connection_help = false;
+                }
+                egui::ScrollArea::vertical().show(ui,|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.set_max_width(470.0);
+                        ui.add_space(18.0);
+                        river(ui,100.0,intensity);
+                        ui.add_space(12.0);
+                        if self.connected {
+                            ui.heading("Your I2P session is active");
+                            ui.label("Share your link privately. Replies appear in Requests.");
+                            ui.add_space(12.0);
+                            self.invite_actions(ui,lang,bridge);
+                            return;
+                        }
+                        ui.heading("Let’s get Oort connected");
+                        ui.label("Oort uses a separate app called i2pd for invitations and messages. Both people need a connection.");
+                        ui.add_space(16.0);
+                        egui::Frame::NONE.fill(CHALK_PEBBLE).inner_margin(18).corner_radius(18).show(ui,|ui| {
+                            ui.set_max_width(412.0);
+                            ui.strong("On a Mac with Homebrew");
+                            ui.label("If you don’t have an I2P router, run this in Terminal. It installs i2pd and starts it now and at login.");
+                            let command = "brew install i2pd && brew services start i2pd";
+                            ui.add_space(8.0);
+                            ui.monospace(command);
+                            if ui.button(if self.setup_copied { "Copied" } else { "Copy setup command" }).clicked() {
+                                ui.ctx().copy_text(command.to_owned());
+                                self.setup_copied = true;
+                            }
+                            ui.hyperlink_to("Homebrew setup", "https://brew.sh/");
+                            ui.add_space(10.0);
+                            ui.strong("Already using I2P?");
+                            ui.label(format!("Check that your router’s SAM interface is listening on {}.",self.sam_address));
+                        });
+                        ui.add_space(14.0);
+                        ui.label("Oort retries automatically. Leave this window open while it connects.");
+                    });
+                });
+            });
+    }
+
     fn copy_invite(&mut self, ui: &mut egui::Ui, bridge: &ScreenBridge) -> Result<(),String> {
         self.refresh_local_destination(bridge);
         let destination = self.local_destination.clone()
@@ -1678,6 +1772,7 @@ impl ChatUi {
     }
 
     fn paste_invite(&mut self) {
+        self.connection_help = false;
         self.active_view = ActiveView::Chat;
         self.status_error = None;
         self.link_notice = None;
@@ -1695,13 +1790,14 @@ impl ChatUi {
 
     fn invite_actions(&mut self, ui: &mut egui::Ui, lang: Language, bridge: &ScreenBridge) {
         let copied = self.copied_notice.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        let label = if copied { words(lang,"Link copied!","¡Enlace copiado!","链接已复制") }
+        let label = if !self.connected { "Set up invitations" } else if copied { words(lang,"Link copied!","¡Enlace copiado!","链接已复制") }
             else { words(lang,"Copy invite link","Copiar invitación","复制邀请链接") };
         let width = ui.available_width().min(320.0);
         if ui.add_sized([width,40.0], egui::Button::new(egui::RichText::new(label).size(15.0)
             .strong().color(WARM_CREAM)).fill(MUTED_CLAY_OCHRE).corner_radius(14)).clicked() {
             self.copied_notice = None;
-            self.link_notice = self.copy_invite(ui,bridge).err();
+            if self.connected { self.link_notice = self.copy_invite(ui,bridge).err(); }
+            else { self.open_connection_help(); }
         }
         if ui.add_sized([width,32.0], egui::Button::new(words(lang,"Paste an invitation","Pegar invitación","粘贴邀请"))
             .fill(CHALK_PEBBLE).corner_radius(12)).clicked() {
@@ -1747,6 +1843,10 @@ impl ChatUi {
             x25519_public: local_x,
         };
 
+        if self.connection_help && !self.show_add_peer {
+            self.connection_card(ui,lang,bridge,intensity);
+            return;
+        }
         if self.show_add_peer {
             // Give the editor its own surface. Don't leave chat controls competing
             // for focus or overlapping the buttons on short, scaled windows.
@@ -1807,7 +1907,7 @@ impl ChatUi {
         };
 
         let peer_name = self.peers[selected_idx].nickname.clone();
-        let peer_dest = self.peers[selected_idx].destination_short.clone();
+        let peer_dest = if self.connected { "I2P session active" } else { "Offline · Messages stay queued" };
         let peer_identity = self.peers[selected_idx].identity();
         let peer_verified = self.peers[selected_idx].verified;
         let mut toggle_verified = false;
@@ -1830,7 +1930,7 @@ impl ChatUi {
                                 .color(CHARCOAL_SLATE),
                         );
                         ui.label(
-                            egui::RichText::new(&peer_dest)
+                            egui::RichText::new(peer_dest)
                                 .size(11.5)
                                 .color(DUSTY_UMBER),
                         );
@@ -2022,7 +2122,7 @@ impl ChatUi {
                                     "A little hello goes a long way.","Un saludo es un buen comienzo.","先打个招呼吧。")).color(DUSTY_UMBER));
                             });
                         }
-                        let max_bubble_w = (ui.available_width() * 0.68).clamp(200.0, 520.0);
+                        let max_bubble_w = (ui.available_width() * 0.72).clamp(160.0, 480.0);
                         for (idx, msg) in self.messages.iter().enumerate() {
                             let slide_px = (1.0 - msg.spring.position).max(0.0) * 18.0;
                             if slide_px > 0.1 {
@@ -2063,7 +2163,9 @@ impl ChatUi {
                                     .corner_radius(egui::CornerRadius::same(16))
                                     .inner_margin(egui::Margin::symmetric(14, 10))
                                     .show(ui, |ui| {
-                                        ui.set_max_width(max_bubble_w);
+                                        let text_width = ui.painter().layout_no_wrap(msg.body.chars().take(120).collect::<String>(),
+                                            egui::FontId::proportional(15.5),body_color).size().x;
+                                        ui.set_max_width(text_width.max(if msg.outgoing { 165.0 } else { 76.0 }).min(max_bubble_w));
                                         ui.vertical(|ui| {
                                             let label = egui::Label::new(egui::RichText::new(&msg.body)
                                                 .size(15.5).color(body_color)).selectable(true).wrap();
@@ -2078,7 +2180,7 @@ impl ChatUi {
                                                 format!(
                                                     "{} · {}",
                                                     msg.timestamp,
-                                                    delivery_label(lang, msg.status)
+                                                    delivery_label(lang, msg.status, self.connected)
                                                 )
                                             } else {
                                                 msg.timestamp.clone()
@@ -2368,10 +2470,11 @@ impl ChatUi {
     }
 }
 
-fn delivery_label(lang: Language, status: DeliveryStatus) -> &'static str {
+fn delivery_label(lang: Language, status: DeliveryStatus, connected: bool) -> &'static str {
     match status {
         DeliveryStatus::Saved => lang.text(TextKey::DeliverySaved),
-        DeliveryStatus::Waiting => lang.text(TextKey::DeliveryWaiting),
+        DeliveryStatus::Waiting if !connected => words(lang,"Queued offline","En cola sin conexión","离线排队中"),
+        DeliveryStatus::Waiting => words(lang,"Awaiting delivery","Pendiente de entrega","等待送达"),
         DeliveryStatus::Delivered => lang.text(TextKey::DeliveryDelivered),
     }
 }
@@ -2551,6 +2654,62 @@ mod tests {
             assert!(chat.focus_chat && chat.messages_dirty && !chat.show_add_peer);
             assert!(chat.search.is_empty());
         }
+    }
+
+    #[test]
+    fn visible_sidebar_and_connection_states() {
+        let ctx = egui::Context::default();
+        let bridge = ScreenBridge::disconnected_for_ui_test();
+        let mut chat = ChatUi::default();
+        chat.my_nickname = "Gudi".into();
+        chat.vault_state = VaultUiState::Unlocked { signing_public:[1;32],x25519_public:[2;32] };
+        chat.peers = vec![saved_friend("Zac")];
+        chat.selected_peer = Some(0);
+        chat.messages.push(BubbleItem { msg_id:[3;32], outgoing:true, body:"Hello".into(),
+            timestamp:"06:35".into(),status:DeliveryStatus::Waiting,spring:Spring::settled(1.0) });
+        let render = |chat: &mut ChatUi| {
+            let mut text = String::new();
+            for _ in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(1024.0,672.0))),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input,|ui| {
+                    chat.render_sidebar(ui,Language::En,0.0,0.0,&bridge);
+                    chat.render_chat_area(ui,Language::En,0.0,0.0,&bridge);
+                });
+                text.clear();
+                for item in output.shapes {
+                    if let egui::Shape::Text(t) = item.shape {
+                        text.push_str(t.galley.text());
+                        text.push(' ');
+                    }
+                }
+            }
+            text
+        };
+        let offline = render(&mut chat);
+        for item in ["Zac","Requests  0","Set up invitations","Queued offline"] {
+            assert!(offline.contains(item),"{item} missing from {offline}");
+        }
+        chat.show_requests = true;
+        chat.open_connection_help();
+        let setup = render(&mut chat);
+        assert!(setup.contains("No new requests") && setup.contains("Copy setup command"),"{setup}");
+        chat.connection_help = false;
+        chat.connected = true;
+        chat.requests.push(("sample".into(),"Fern".into()));
+        let online = render(&mut chat);
+        for item in ["Requests  1","Fern","Copy invite link","Awaiting delivery"] {
+            assert!(online.contains(item),"{item} missing from {online}");
+        }
+    }
+
+    #[test]
+    fn delivery_status_does_not_blame_the_recipient() {
+        assert_eq!(delivery_label(Language::En,DeliveryStatus::Waiting,false),"Queued offline");
+        assert_eq!(delivery_label(Language::En,DeliveryStatus::Waiting,true),"Awaiting delivery");
+        assert_eq!(delivery_label(Language::En,DeliveryStatus::Delivered,false),delivery_label(Language::En,DeliveryStatus::Delivered,true));
     }
 
     #[test]

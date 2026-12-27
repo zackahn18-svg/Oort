@@ -17,6 +17,7 @@ pub enum Action {
     Accept(String, String),
     Decide(String, bool),
     Status,
+    Session(bool),
     Next,
     Receive(String, Vec<u8>),
     Delivered([u8;32]),
@@ -27,6 +28,7 @@ impl Action {
         match self {
             Self::Accept(uri, name) => { w.u8(1); w.str(uri,4096)?; w.str(name,256)?; }
             Self::Decide(uri, yes) => { w.u8(2); w.str(uri,4096)?; w.bool(*yes); }
+            Self::Session(active) => { w.u8(7); w.bool(*active); }
             Self::Status => w.u8(3),
             Self::Next => w.u8(4),
             Self::Receive(origin, packet) => { w.u8(5); w.str(origin,1024)?; w.bytes(packet,8192)?; }
@@ -39,6 +41,7 @@ impl Action {
         Ok(match r.u8()? {
             1 => Self::Accept(r.str(4096)?,r.str(256)?),
             2 => Self::Decide(r.str(4096)?,r.bool()?),
+            7 => Self::Session(r.bool()?),
             3 => Self::Status,
             4 => Self::Next,
             5 => Self::Receive(r.str(1024)?,r.bytes(8192)?),
@@ -195,9 +198,15 @@ impl VaultService {
 
     pub(super) fn link_action(&mut self, action: Action) -> Result<VaultResponse,String> {
         let now = unix_now_secs();
+        if let Action::Session(active) = &action {
+            self.last_live_session = (*active).then(Instant::now);
+            return Ok(VaultResponse::Ok);
+        }
         let mut q = self.read_links(now)?;
         match action {
+            Action::Session(_) => unreachable!(),
             Action::Status => return Ok(VaultResponse::LinkStatus {
+                connected: self.last_live_session.is_some_and(|t| t.elapsed() < Duration::from_secs(9)),
                 requests: q.inbox.iter().filter(|o| !o.declined).take(12).map(|o| o.uri.clone()).collect(),
                 waiting: q.replies.iter().map(|r| r.recipient).collect(),
             }),
@@ -341,13 +350,17 @@ mod tests {
         assert_eq!(q.inbox.len(),1);
         assert!(a.load_decrypted_contacts().unwrap().is_empty());
         assert_eq!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus {
-            requests: vec![q.inbox[0].uri.clone()], waiting: vec![]
+            connected: false, requests: vec![q.inbox[0].uri.clone()], waiting: vec![]
         });
+        assert!(matches!(call(&mut a,Screen,Links(Action::Session(true))),VaultResponse::Error(_)));
+        assert_eq!(call(&mut a,Network,Links(Action::Session(true))),VaultResponse::Ok);
+        assert!(matches!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus { connected:true,.. }));
+        a.last_live_session = Some(Instant::now() - Duration::from_secs(15));
         let approve = Links(Action::Decide(q.inbox[0].uri.clone(),true));
         assert!(matches!(call(&mut a,Network,approve.clone()),VaultResponse::Error(_)));
         assert_eq!(call(&mut a,Screen,approve),VaultResponse::Ok);
         assert_eq!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus {
-            requests: vec![], waiting: vec![]
+            connected: false, requests: vec![], waiting: vec![]
         });
         assert_eq!(a.load_decrypted_contacts().unwrap()[0].nickname,"Bob");
         assert_eq!(call(&mut a,Network,receive("bob.b32.i2p")),VaultResponse::Ok);

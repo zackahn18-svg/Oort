@@ -382,7 +382,7 @@ impl VaultRequest {
         matches!(
             self,
             Self::Status
-                | Self::Links(links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
+                | Self::Links(links::Action::Session(_) | links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
                 | Self::StoreInboundCiphertext { .. }
                 | Self::ListMessageDigests { .. }
                 | Self::UpdateDeliveryStatus { .. }
@@ -398,7 +398,7 @@ impl VaultRequest {
         matches!(
             self,
             Self::GetTransportDestination | Self::StoreTransportDestination { .. }
-                | Self::Links(links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
+                | Self::Links(links::Action::Session(_) | links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
         )
     }
 
@@ -785,7 +785,7 @@ impl VaultRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultResponse {
     LinkPacket { destination: String, packet: Vec<u8> },
-    LinkStatus { requests: Vec<String>, waiting: Vec<[u8;32]> },
+    LinkStatus { connected: bool, requests: Vec<String>, waiting: Vec<[u8;32]> },
     Ok,
     Status {
         has_vault: bool,
@@ -838,8 +838,9 @@ impl VaultResponse {
                 w.str(destination, 1024)?;
                 w.bytes(packet, 8192)?;
             }
-            Self::LinkStatus { requests, waiting } => {
+            Self::LinkStatus { connected, requests, waiting } => {
                 w.u8(18);
+                w.bool(*connected);
                 if requests.len() > 12 { return Err(invalid_data("too many requests")); }
                 w.u8(requests.len() as u8);
                 for uri in requests { w.str(uri,4096)?; }
@@ -997,11 +998,12 @@ impl VaultResponse {
         let resp = match tag {
             17 => Self::LinkPacket { destination: r.str(1024)?, packet: r.bytes(8192)? },
             18 => {
+                let connected = r.bool()?;
                 let count = r.u8()?;
                 if count > 12 { return Err(invalid_data("too many requests")); }
                 let mut requests = Vec::new();
                 for _ in 0..count { requests.push(r.str(4096)?); }
-                Self::LinkStatus { requests, waiting: r.keys32(32)? }
+                Self::LinkStatus { connected, requests, waiting: r.keys32(32)? }
             },
             1 => Self::Ok,
             2 => Self::Status {
@@ -1196,6 +1198,7 @@ impl ControlMessage {
 /// Enforces caller-scoped allowlists and never exposes secret keys or arbitrary signing.
 pub struct VaultService {
     root: Option<PathBuf>,
+    last_live_session: Option<Instant>,
     session_started: bool,
     enclave: VaultEnclave,
     store: Option<LocalStore>,
@@ -1212,6 +1215,7 @@ impl VaultService {
         let header = header_path.as_deref().and_then(load_vault_header);
         Self {
             root: header_path.as_ref().and_then(|p| p.parent()).map(Path::to_owned),
+            last_live_session: None,
             session_started: false,
             enclave: VaultEnclave::new(tarpit),
             store,
@@ -3601,7 +3605,9 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
                         continue;
                     }
 
-                    if !session_active.load(Ordering::SeqCst)
+                    let active = session_active.load(Ordering::SeqCst);
+                    let _ = vault_call(&vault_tx, VaultRequest::Links(links::Action::Session(active))).await;
+                    if !active
                         && last_session_attempt
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                     {
@@ -3739,6 +3745,16 @@ pub struct ScreenBridge {
 }
 
 impl ScreenBridge {
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_ui_test() -> Self {
+        Self {
+            vault_pipe: Mutex::new(ScreenVaultPipe::Qubes(None)),
+            launcher_tx: None,
+            control_rx: mpsc::channel(1).1,
+            invites: mpsc::channel(1).1,
+        }
+    }
+
     /// Recovers the `Vault` (`stdin`/`stdout`) and `Launcher` (FD 3/4 or Windows handles) pipes,
     /// applies the `Screen` OS sandbox, and starts a non-blocking control reader thread.
     pub fn init(args: &RoleArgs) -> io::Result<Self> {
