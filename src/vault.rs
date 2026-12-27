@@ -1691,7 +1691,7 @@ fn encode_peer_ratchet_state(state: &PeerRatchetState) -> Result<Vec<u8>, VaultE
 
 fn decode_peer_ratchet_state(bytes: &[u8]) -> Result<PeerRatchetState, VaultError> {
     let mut pos = 0usize;
-    let take = |buf: &[u8], cur: &mut usize, n: usize| -> Result<&[u8], VaultError> {
+    fn take<'a>(buf: &'a [u8], cur: &mut usize, n: usize) -> Result<&'a [u8], VaultError> {
         let end = cur.checked_add(n).ok_or(VaultError::CorruptEnvelope)?;
         if end > buf.len() {
             return Err(VaultError::CorruptEnvelope);
@@ -1699,21 +1699,21 @@ fn decode_peer_ratchet_state(bytes: &[u8]) -> Result<PeerRatchetState, VaultErro
         let s = &buf[*cur..end];
         *cur = end;
         Ok(s)
-    };
-    let read_u32 = |buf: &[u8], cur: &mut usize| -> Result<u32, VaultError> {
+    }
+    fn read_u32(buf: &[u8], cur: &mut usize) -> Result<u32, VaultError> {
         let b = take(buf, cur, 4)?;
         Ok(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    };
-    let read_arr32 = |buf: &[u8], cur: &mut usize| -> Result<[u8; 32], VaultError> {
+    }
+    fn read_arr32(buf: &[u8], cur: &mut usize) -> Result<[u8; 32], VaultError> {
         take(buf, cur, 32)?
             .try_into()
             .map_err(|_| VaultError::CorruptEnvelope)
-    };
-    let read_arr12 = |buf: &[u8], cur: &mut usize| -> Result<[u8; 12], VaultError> {
+    }
+    fn read_arr12(buf: &[u8], cur: &mut usize) -> Result<[u8; 12], VaultError> {
         take(buf, cur, 12)?
             .try_into()
             .map_err(|_| VaultError::CorruptEnvelope)
-    };
+    }
 
     if take(bytes, &mut pos, 4)? != RATCHET_STATE_MAGIC {
         return Err(VaultError::CorruptEnvelope);

@@ -268,7 +268,7 @@ pub struct DecryptedMessage {
 
 /// Strict allowlist of requests accepted by the isolated `Vault` process (Bus 1 + Bus 2).
 /// `Vault` never returns raw secret keys and never signs arbitrary caller-supplied bytes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultRequest {
     Status,
     CreateVault {
@@ -763,7 +763,7 @@ impl VaultRequest {
 }
 
 /// Responses emitted by the isolated `Vault` process.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultResponse {
     Ok,
     Status {
