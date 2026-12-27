@@ -61,6 +61,7 @@ const RATCHET_STATE_AAD_CONTEXT: &[u8] = b"oort.vault.ratchetstate.v1";
 const STORED_MSG_AAD_CONTEXT: &[u8] = b"oort.vault.storedmsg.v1";
 const OUTBOX_TAG_CONTEXT: &[u8] = b"oort.vault.outboxtag.v1";
 const OUTBOX_DEST_AAD_CONTEXT: &[u8] = b"oort.vault.outboxdest.v1";
+const TRANSPORT_DEST_AAD_CONTEXT: &[u8] = b"oort.vault.transportdest.v1";
 const RATCHET_STATE_MAGIC: [u8; 4] = *b"ORST";
 const RATCHET_STATE_VERSION: u8 = 1;
 
@@ -182,6 +183,7 @@ pub enum VaultError {
     RandomnessFailed,
     KdfFailed,
     CryptoFailed,
+    InvalidInput,
 }
 
 impl fmt::Display for VaultError {
@@ -211,6 +213,7 @@ impl fmt::Display for VaultError {
             Self::RandomnessFailed => write!(f, "OS cryptographic randomness unavailable"),
             Self::KdfFailed => write!(f, "Argon2id key derivation failed"),
             Self::CryptoFailed => write!(f, "authenticated encryption failed"),
+            Self::InvalidInput => write!(f, "invalid vault input"),
         }
     }
 }
@@ -1473,6 +1476,30 @@ impl VaultEnclave {
         self.decrypt_local(sealed, &aad)
     }
 
+    /// Encrypts the dedicated SAMv3 transport destination private key under `storage_key`,
+    /// bound to its canonical `.b32.i2p` address via BLAKE3 AAD.
+    pub fn encrypt_transport_destination(
+        &self,
+        local_destination: &str,
+        sam_private_key: &[u8],
+    ) -> Result<SealedBox, VaultError> {
+        if local_destination.trim().is_empty() || sam_private_key.is_empty() {
+            return Err(VaultError::InvalidInput);
+        }
+        let aad = transport_dest_aad(local_destination);
+        self.encrypt_local(sam_private_key, &aad)
+    }
+
+    /// Decrypts the dedicated SAMv3 transport destination private key sealed under `storage_key`.
+    pub fn decrypt_transport_destination(
+        &self,
+        local_destination: &str,
+        sealed: &SealedBox,
+    ) -> Result<Vec<u8>, VaultError> {
+        let aad = transport_dest_aad(local_destination);
+        self.decrypt_local(sealed, &aad)
+    }
+
     fn run_tarpit_pass(&self, salt: &[u8; 32]) -> Result<(), VaultError> {
         let (mem_kib, iters, lanes) = self.tarpit.params_for_failures(self.failed_attempts);
         let params =
@@ -1596,6 +1623,15 @@ fn outbox_dest_aad(
     aad.extend_from_slice(conv_bytes);
     aad.extend_from_slice(destination_tag);
     aad
+}
+
+fn transport_dest_aad(local_destination: &str) -> [u8; 32] {
+    let dest_bytes = local_destination.as_bytes();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(TRANSPORT_DEST_AAD_CONTEXT);
+    hasher.update(&(dest_bytes.len() as u32).to_be_bytes());
+    hasher.update(dest_bytes);
+    *hasher.finalize().as_bytes()
 }
 
 fn encode_peer_ratchet_state(state: &PeerRatchetState) -> Result<Vec<u8>, VaultError> {
@@ -2755,6 +2791,31 @@ mod tests {
         assert!(
             vault
                 .decrypt_outbox_destination(&msg_id, "dm-other", &tag, &sealed_dest)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn transport_destination_round_trips_and_rejects_wrong_b32_aad() {
+        let mut vault = VaultEnclave::new(test_tarpit());
+        let (_hdr, _) = vault.create(b"dest-pw", None, false).expect("create");
+        let b32 = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst.b32.i2p";
+        let sam_key = b"MockSamPrivateDestinationBase64~-==";
+
+        assert!(vault.encrypt_transport_destination("", sam_key).is_err());
+        assert!(vault.encrypt_transport_destination(b32, b"").is_err());
+
+        let sealed = vault
+            .encrypt_transport_destination(b32, sam_key)
+            .expect("seal transport dest");
+        let opened = vault
+            .decrypt_transport_destination(b32, &sealed)
+            .expect("open transport dest");
+        assert_eq!(opened, sam_key);
+
+        assert!(
+            vault
+                .decrypt_transport_destination("other.b32.i2p", &sealed)
                 .is_err()
         );
     }

@@ -1,10 +1,11 @@
 #![allow(dead_code)]
 
-use crate::bus::{Bus2Message, Bus4Message, Bus5Message};
+use crate::bus::{Bus2Message, Bus3Message, Bus4Message, Bus5Message};
 use crate::config::{Config, TransportConfig};
 use crate::db::{
     ContactPayload, ContactRecord, DeliveryStatus, LocalStore, MessageRecord,
-    OutboxDestinationPayload, OutboxRecord, RatchetRecord, fallback_outbox_tag,
+    OutboxDestinationPayload, OutboxRecord, RatchetRecord, TransportDestinationRecord,
+    fallback_outbox_tag,
 };
 use crate::fastops::securezero;
 use crate::guard::{GuardSupervisor, TamperDecision};
@@ -14,7 +15,7 @@ use crate::sync::{
     SyncWirePacket, compute_message_id, invite_signing_transcript,
     member_addition_signing_transcript, member_key_binding_transcript, validate_conversation_id,
 };
-use crate::transport::{TransportRouter, resolve_route};
+use crate::transport::{I2pSamDriver, SamSessionMaterial, TransportRouter, resolve_route};
 use crate::vault::{
     PeerIdentity, SealedBox, SealedPeerMessage, TarpitPolicy, VaultEnclave, VaultHeader,
 };
@@ -38,6 +39,7 @@ const IPC_MAGIC: [u8; 4] = *b"OIPC";
 const VAULT_HEADER_FILENAME: &str = "vault.bin";
 const MAX_PASS_BYTES: usize = 1_024;
 const MAX_KEYFILE_BYTES: usize = 16_384;
+const MAX_SAM_KEY_BYTES: usize = 4_096;
 const MAX_RECIPIENTS_IPC: usize = 256;
 const MAX_DIGESTS_IPC: usize = 512;
 
@@ -362,6 +364,11 @@ pub enum VaultRequest {
     },
     ListPendingOutbox,
     GetAuthorizedPeers,
+    GetTransportDestination,
+    StoreTransportDestination {
+        local_destination: String,
+        sam_private_key: Vec<u8>,
+    },
 }
 
 impl VaultRequest {
@@ -374,7 +381,16 @@ impl VaultRequest {
                 | Self::UpdateDeliveryStatus { .. }
                 | Self::ListPendingOutbox
                 | Self::GetAuthorizedPeers
+                | Self::GetTransportDestination
+                | Self::StoreTransportDestination { .. }
                 | Self::Shutdown
+        )
+    }
+
+    fn is_network_only(&self) -> bool {
+        matches!(
+            self,
+            Self::GetTransportDestination | Self::StoreTransportDestination { .. }
         )
     }
 
@@ -582,6 +598,15 @@ impl VaultRequest {
             }
             Self::ListPendingOutbox => w.u8(20),
             Self::GetAuthorizedPeers => w.u8(21),
+            Self::GetTransportDestination => w.u8(22),
+            Self::StoreTransportDestination {
+                local_destination,
+                sam_private_key,
+            } => {
+                w.u8(23);
+                w.str(local_destination, 1_024)?;
+                w.bytes(sam_private_key, MAX_SAM_KEY_BYTES)?;
+            }
         }
         Ok(w.finish())
     }
@@ -725,6 +750,11 @@ impl VaultRequest {
             }
             20 => Self::ListPendingOutbox,
             21 => Self::GetAuthorizedPeers,
+            22 => Self::GetTransportDestination,
+            23 => Self::StoreTransportDestination {
+                local_destination: r.str(1_024)?,
+                sam_private_key: r.bytes(MAX_SAM_KEY_BYTES)?,
+            },
             _ => return Err(invalid_data("unknown vault request tag")),
         };
         r.expect_eof()?;
@@ -741,6 +771,7 @@ pub enum VaultResponse {
         unlocked: bool,
         signing_public: Option<[u8; 32]>,
         x25519_public: Option<[u8; 32]>,
+        local_destination: Option<String>,
         failed_attempts: u32,
     },
     VaultIdentity {
@@ -771,6 +802,10 @@ pub enum VaultResponse {
     Messages(Vec<DecryptedMessage>),
     PendingOutbox(Vec<PendingOutboxEntry>),
     AuthorizedPeers(Vec<PeerEndpoint>),
+    TransportDestination {
+        local_destination: Option<String>,
+        sam_private_key: Option<Vec<u8>>,
+    },
 }
 
 impl VaultResponse {
@@ -783,6 +818,7 @@ impl VaultResponse {
                 unlocked,
                 signing_public,
                 x25519_public,
+                local_destination,
                 failed_attempts,
             } => {
                 w.u8(2);
@@ -790,6 +826,7 @@ impl VaultResponse {
                 w.bool(*unlocked);
                 w.opt_fixed32(signing_public.as_ref());
                 w.opt_fixed32(x25519_public.as_ref());
+                w.opt_str(local_destination.as_deref(), 1_024)?;
                 w.u32(*failed_attempts);
             }
             Self::VaultIdentity {
@@ -909,6 +946,14 @@ impl VaultResponse {
                     w.peer_endpoint(p)?;
                 }
             }
+            Self::TransportDestination {
+                local_destination,
+                sam_private_key,
+            } => {
+                w.u8(16);
+                w.opt_str(local_destination.as_deref(), 1_024)?;
+                w.opt_bytes(sam_private_key.as_deref(), MAX_SAM_KEY_BYTES)?;
+            }
         }
         Ok(w.finish())
     }
@@ -923,6 +968,7 @@ impl VaultResponse {
                 unlocked: r.bool()?,
                 signing_public: r.opt_fixed32()?,
                 x25519_public: r.opt_fixed32()?,
+                local_destination: r.opt_str(1_024)?,
                 failed_attempts: r.u32()?,
             },
             3 => Self::VaultIdentity {
@@ -1029,6 +1075,10 @@ impl VaultResponse {
                 }
                 Self::AuthorizedPeers(list)
             }
+            16 => Self::TransportDestination {
+                local_destination: r.opt_str(1_024)?,
+                sam_private_key: r.opt_bytes(MAX_SAM_KEY_BYTES)?,
+            },
             _ => return Err(invalid_data("unknown vault response tag")),
         };
         r.expect_eof()?;
@@ -1187,6 +1237,12 @@ impl VaultService {
                 true,
             );
         }
+        if caller != VaultCaller::Network && req.is_network_only() {
+            return (
+                VaultResponse::Error("request forbidden for screen role".to_owned()),
+                true,
+            );
+        }
 
         match req {
             VaultRequest::Status => {
@@ -1195,12 +1251,18 @@ impl VaultService {
                 let unlocked = self.enclave.is_unlocked();
                 let signing_public = self.enclave.signing_public_key().ok();
                 let x25519_public = self.enclave.x25519_public_key().ok();
+                let local_destination = self
+                    .store
+                    .as_ref()
+                    .and_then(|s| s.get_transport_destination().ok().flatten())
+                    .map(|r| r.local_destination);
                 (
                     VaultResponse::Status {
                         has_vault,
                         unlocked,
                         signing_public,
                         x25519_public,
+                        local_destination,
                         failed_attempts: self.enclave.failed_attempts(),
                     },
                     true,
@@ -1980,6 +2042,112 @@ impl VaultService {
                     Err(err) => (VaultResponse::Error(err), true),
                 }
             }
+            VaultRequest::GetTransportDestination => {
+                if !self.enclave.is_unlocked() {
+                    return (
+                        VaultResponse::TransportDestination {
+                            local_destination: None,
+                            sam_private_key: None,
+                        },
+                        true,
+                    );
+                }
+                let Some(store) = self.store.as_ref() else {
+                    return (
+                        VaultResponse::Error("local store unavailable".to_owned()),
+                        true,
+                    );
+                };
+                match store.get_transport_destination() {
+                    Ok(Some(rec)) => match self.enclave.decrypt_transport_destination(
+                        &rec.local_destination,
+                        &SealedBox {
+                            nonce: rec.nonce,
+                            ciphertext: rec.ciphertext,
+                        },
+                    ) {
+                        Ok(plain) => (
+                            VaultResponse::TransportDestination {
+                                local_destination: Some(rec.local_destination),
+                                sam_private_key: Some(plain),
+                            },
+                            true,
+                        ),
+                        Err(err) => (VaultResponse::Error(err.to_string()), true),
+                    },
+                    Ok(None) => (
+                        VaultResponse::TransportDestination {
+                            local_destination: None,
+                            sam_private_key: None,
+                        },
+                        true,
+                    ),
+                    Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
+            VaultRequest::StoreTransportDestination {
+                local_destination,
+                mut sam_private_key,
+            } => {
+                if !self.enclave.is_unlocked() {
+                    securezero(&mut sam_private_key);
+                    return (VaultResponse::Error("vault is locked".to_owned()), true);
+                }
+                let Some(store) = self.store.as_ref() else {
+                    securezero(&mut sam_private_key);
+                    return (
+                        VaultResponse::Error("local store unavailable".to_owned()),
+                        true,
+                    );
+                };
+                if !local_destination.ends_with(".b32.i2p")
+                    || resolve_route(&local_destination, None, true).is_err()
+                {
+                    securezero(&mut sam_private_key);
+                    return (
+                        VaultResponse::Error("invalid .b32.i2p transport destination".to_owned()),
+                        true,
+                    );
+                }
+                let valid_key = !sam_private_key.is_empty()
+                    && sam_private_key.len() <= MAX_SAM_KEY_BYTES
+                    && sam_private_key.iter().all(|&b| {
+                        b.is_ascii_alphanumeric()
+                            || b == b'-'
+                            || b == b'~'
+                            || b == b'+'
+                            || b == b'/'
+                            || b == b'='
+                    });
+                if !valid_key {
+                    securezero(&mut sam_private_key);
+                    return (
+                        VaultResponse::Error("invalid SAM destination key material".to_owned()),
+                        true,
+                    );
+                }
+                let sealed = self
+                    .enclave
+                    .encrypt_transport_destination(&local_destination, &sam_private_key);
+                securezero(&mut sam_private_key);
+                let sealed = match sealed {
+                    Ok(s) => s,
+                    Err(err) => return (VaultResponse::Error(err.to_string()), true),
+                };
+                match store.insert_transport_destination_if_absent(&TransportDestinationRecord {
+                    local_destination,
+                    nonce: sealed.nonce,
+                    ciphertext: sealed.ciphertext,
+                    created_at: unix_now_secs() as i64,
+                }) {
+                    Ok(true) => (VaultResponse::Ok, true),
+                    Ok(false) => (
+                        VaultResponse::Error("transport destination already exists".to_owned()),
+                        true,
+                    ),
+                    Err(err) => (VaultResponse::Error(err.to_string()), true),
+                }
+            }
             VaultRequest::Shutdown => {
                 self.enclave.zeroize_all();
                 if let Some(ref store) = self.store {
@@ -2005,22 +2173,26 @@ pub fn serve_vault_pipe<R: Read, W: Write>(
     reader: &mut R,
     writer: &mut W,
 ) -> io::Result<()> {
-    while let Some(raw) = read_frame(reader)? {
-        let (resp, keep_running) = match VaultRequest::decode(&raw) {
+    while let Some(mut raw) = read_frame(reader)? {
+        let decoded = VaultRequest::decode(&raw);
+        securezero(&mut raw);
+        let (resp, keep_running) = match decoded {
             Ok(req) => {
                 let mut svc = service.lock().unwrap_or_else(|e| e.into_inner());
                 svc.handle_request(caller, req)
             }
             Err(err) => (VaultResponse::Error(err.to_string()), true),
         };
-        let encoded = match resp.encode() {
+        let mut encoded = match resp.encode() {
             Ok(bytes) if bytes.len() <= MAX_IPC_FRAME_BYTES => bytes,
             Ok(_) => {
                 VaultResponse::Error("IPC response exceeded frame limit".to_owned()).encode()?
             }
             Err(err) => VaultResponse::Error(err.to_string()).encode()?,
         };
-        write_frame(writer, &encoded)?;
+        let write_res = write_frame(writer, &encoded);
+        securezero(&mut encoded);
+        write_res?;
         if !keep_running {
             break;
         }
@@ -3177,12 +3349,16 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
             .spawn(move || {
                 while let Some((req, reply_tx)) = vault_rx.blocking_recv() {
                     let result = (|| -> io::Result<VaultResponse> {
-                        let encoded = req.encode()?;
-                        write_frame(&mut writer, &encoded)?;
-                        let raw = read_frame(&mut reader)?.ok_or_else(|| {
+                        let mut encoded = req.encode()?;
+                        let write_res = write_frame(&mut writer, &encoded);
+                        securezero(&mut encoded);
+                        write_res?;
+                        let mut raw = read_frame(&mut reader)?.ok_or_else(|| {
                             io::Error::new(io::ErrorKind::UnexpectedEof, "vault pipe closed")
                         })?;
-                        VaultResponse::decode(&raw)
+                        let decoded = VaultResponse::decode(&raw);
+                        securezero(&mut raw);
+                        decoded
                     })();
                     let closed = result.as_ref().err().is_some_and(is_pipe_closed);
                     let _ = reply_tx.send(result);
@@ -3196,27 +3372,32 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
         let (bus2_tx, mut bus2_rx) = mpsc::channel(64);
         let (bus3_tx, mut bus3_rx) = mpsc::channel(64);
         let (bus4_tx, mut bus4_rx) = mpsc::channel(64);
-        let mut sync = SyncEngine::new(bus2_tx, bus3_tx);
+        let mut sync = SyncEngine::new(bus2_tx, bus3_tx.clone());
+        let session_id = format!("oortnet{}", std::process::id());
 
-        let accept_task = match TransportRouter::new(transport_config, "oortnet", bus4_tx) {
-            Ok(mut router) => {
-                let accept = router.spawn_inbound_accept_loop();
-                tokio::spawn(async move {
-                    let _ = router.run(bus3_rx).await;
-                });
-                Some(accept)
-            }
-            Err(err) => {
-                eprintln!("oort network transport init error: {err}");
-                tokio::spawn(async move {
-                    while bus3_rx.recv().await.is_some() {}
-                });
-                None
-            }
-        };
+        let (accept_task, session_active) =
+            match TransportRouter::new(transport_config.clone(), session_id.clone(), bus4_tx) {
+                Ok(mut router) => {
+                    let active = router.session_active_flag();
+                    let accept = router.spawn_inbound_accept_loop();
+                    tokio::spawn(async move {
+                        let _ = router.run(bus3_rx).await;
+                    });
+                    (Some(accept), active)
+                }
+                Err(err) => {
+                    eprintln!("oort network transport init error: {err}");
+                    tokio::spawn(async move {
+                        while bus3_rx.recv().await.is_some() {}
+                    });
+                    (None, Arc::new(AtomicBool::new(false)))
+                }
+            };
 
         let mut local_signing_pk: Option<[u8; 32]> = None;
         let mut seen_outbox: HashSet<([u8; 32], String)> = HashSet::new();
+        let mut last_session_attempt: Option<Instant> = None;
+        let mut logged_sam_waiting = false;
 
         let mut poll_tick = tokio::time::interval(Duration::from_secs(2));
         poll_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -3282,6 +3463,81 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
                     if !unlocked {
                         seen_outbox.clear();
                         continue;
+                    }
+
+                    if !session_active.load(Ordering::SeqCst)
+                        && last_session_attempt
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+                    {
+                        last_session_attempt = Some(Instant::now());
+                        match vault_call(&vault_tx, VaultRequest::GetTransportDestination).await {
+                            Ok(VaultResponse::TransportDestination {
+                                sam_private_key: Some(key_bytes),
+                                ..
+                            }) => match String::from_utf8(key_bytes) {
+                                Ok(text) => {
+                                    if let Ok(material) = SamSessionMaterial::from_sam_base64(text)
+                                    {
+                                        let _ = bus3_tx
+                                            .send(Bus3Message::StartSession(material))
+                                            .await;
+                                        logged_sam_waiting = false;
+                                    }
+                                }
+                                Err(err) => {
+                                    let mut raw = err.into_bytes();
+                                    securezero(&mut raw);
+                                }
+                            },
+                            Ok(VaultResponse::TransportDestination {
+                                sam_private_key: None,
+                                ..
+                            }) => match I2pSamDriver::new(&transport_config, session_id.clone()) {
+                                Ok(driver) => match driver.generate_destination().await {
+                                    Ok((material, local_b32)) => {
+                                        if let Ok(raw_str) = material.as_str() {
+                                            let raw_key = raw_str.as_bytes().to_vec();
+                                            match vault_call(
+                                                &vault_tx,
+                                                VaultRequest::StoreTransportDestination {
+                                                    local_destination: local_b32,
+                                                    sam_private_key: raw_key,
+                                                },
+                                            )
+                                            .await
+                                            {
+                                                Ok(VaultResponse::Ok) => {
+                                                    let _ = bus3_tx
+                                                        .send(Bus3Message::StartSession(material))
+                                                        .await;
+                                                    logged_sam_waiting = false;
+                                                }
+                                                Err(err) if is_pipe_closed(&err) => break,
+                                                _ => {}
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        if !logged_sam_waiting {
+                                            eprintln!(
+                                                "oort network waiting for local i2pd SAM bridge: {err}"
+                                            );
+                                            logged_sam_waiting = true;
+                                        }
+                                    }
+                                },
+                                Err(err) => {
+                                    if !logged_sam_waiting {
+                                        eprintln!(
+                                            "oort network waiting for local i2pd SAM bridge: {err}"
+                                        );
+                                        logged_sam_waiting = true;
+                                    }
+                                }
+                            },
+                            Err(err) if is_pipe_closed(&err) => break,
+                            _ => {}
+                        }
                     }
 
                     if let Some(local_pk) = local_signing_pk {
@@ -4283,6 +4539,123 @@ mod tests {
             }
             other => panic!("expected Messages, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn transport_destination_ipc_is_network_only_write_once_and_exposed_in_status() {
+        let store = LocalStore::open_in_memory().expect("in-memory db");
+        let mut svc = VaultService::new(test_tarpit(), Some(store), None);
+
+        let (create_resp, _) = svc.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::CreateVault {
+                passphrase: b"dest-ipc-pw".to_vec(),
+                keyfile: None,
+                enable_totp: false,
+            },
+        );
+        assert!(matches!(create_resp, VaultResponse::VaultIdentity { .. }));
+
+        let b32 = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst.b32.i2p";
+        let sam_key = b"MockPrivateSamKeyBase64~-==".to_vec();
+
+        // Screen must NEVER fetch or store the SAM private key.
+        let (denied_get, _) =
+            svc.handle_request(VaultCaller::Screen, VaultRequest::GetTransportDestination);
+        assert!(matches!(denied_get, VaultResponse::Error(_)));
+        let (denied_store, _) = svc.handle_request(
+            VaultCaller::Screen,
+            VaultRequest::StoreTransportDestination {
+                local_destination: b32.to_owned(),
+                sam_private_key: sam_key.clone(),
+            },
+        );
+        assert!(matches!(denied_store, VaultResponse::Error(_)));
+
+        // Network initially sees None.
+        let (empty, _) =
+            svc.handle_request(VaultCaller::Network, VaultRequest::GetTransportDestination);
+        assert_eq!(
+            empty,
+            VaultResponse::TransportDestination {
+                local_destination: None,
+                sam_private_key: None,
+            }
+        );
+
+        // Network can store once; a second overwrite attempt must fail closed.
+        let (stored, _) = svc.handle_request(
+            VaultCaller::Network,
+            VaultRequest::StoreTransportDestination {
+                local_destination: b32.to_owned(),
+                sam_private_key: sam_key.clone(),
+            },
+        );
+        assert_eq!(stored, VaultResponse::Ok);
+
+        let (overwrite, _) = svc.handle_request(
+            VaultCaller::Network,
+            VaultRequest::StoreTransportDestination {
+                local_destination: "other.b32.i2p".to_owned(),
+                sam_private_key: b"OtherKey~-==".to_vec(),
+            },
+        );
+        assert!(matches!(overwrite, VaultResponse::Error(_)));
+
+        // Raw SQLite ciphertext must not contain the plaintext SAM private key.
+        let raw_rec = svc
+            .store
+            .as_ref()
+            .expect("store")
+            .get_transport_destination()
+            .expect("get raw")
+            .expect("record exists");
+        assert_eq!(raw_rec.local_destination, b32);
+        assert!(
+            !raw_rec
+                .ciphertext
+                .windows(sam_key.len())
+                .any(|w| w == sam_key.as_slice())
+        );
+
+        // Network retrieves the decrypted key while Screen only sees the public .b32.i2p via Status.
+        let (fetched, _) =
+            svc.handle_request(VaultCaller::Network, VaultRequest::GetTransportDestination);
+        assert_eq!(
+            fetched,
+            VaultResponse::TransportDestination {
+                local_destination: Some(b32.to_owned()),
+                sam_private_key: Some(sam_key),
+            }
+        );
+
+        let (status, _) = svc.handle_request(VaultCaller::Screen, VaultRequest::Status);
+        assert!(matches!(
+            status,
+            VaultResponse::Status {
+                unlocked: true,
+                local_destination: Some(ref d),
+                ..
+            } if d == b32
+        ));
+
+        // Roundtrip encode/decode check on new IPC variants.
+        let req = VaultRequest::StoreTransportDestination {
+            local_destination: b32.to_owned(),
+            sam_private_key: b"AbCd~-==".to_vec(),
+        };
+        assert_eq!(
+            VaultRequest::decode(&req.encode().expect("enc req")).expect("dec req"),
+            req
+        );
+        let resp = VaultResponse::TransportDestination {
+            local_destination: Some(b32.to_owned()),
+            sam_private_key: Some(b"AbCd~-==".to_vec()),
+        };
+        assert_eq!(
+            VaultResponse::decode(&resp.encode().expect("enc resp")).expect("dec resp"),
+            resp
+        );
     }
 
     #[test]

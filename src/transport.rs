@@ -743,6 +743,82 @@ impl I2pSamDriver {
         self.create_session_on_stream(tcp, material).await
     }
 
+    /// Runs `HELLO VERSION` and `DEST GENERATE SIGNATURE_TYPE=7` over an open SAM stream,
+    /// zeroizing raw reply and key buffers while returning `(material, local_b32)`.
+    pub async fn generate_destination_on_stream<S: AsyncRead + AsyncWrite + Unpin>(
+        &self,
+        raw_stream: S,
+    ) -> Result<(SamSessionMaterial, String), TransportError> {
+        let mut stream = BufReader::new(raw_stream);
+        Self::sam_hello_with_timeout(&mut stream, self.io_timeout).await?;
+
+        let mut reply = tokio::time::timeout(self.io_timeout, async {
+            stream
+                .get_mut()
+                .write_all(b"DEST GENERATE SIGNATURE_TYPE=7\n")
+                .await?;
+            stream.get_mut().flush().await?;
+            read_sam_line(&mut stream).await
+        })
+        .await
+        .map_err(|_| TransportError::Timeout("SAMv3 DEST GENERATE"))??;
+
+        let is_dest_reply = reply.starts_with("DEST REPLY ");
+        let pub_b64 = if is_dest_reply {
+            extract_sam_kv(&reply, "PUB")
+        } else {
+            None
+        };
+        let mut priv_b64 = if is_dest_reply {
+            extract_sam_kv(&reply, "PRIV")
+        } else {
+            None
+        };
+        unsafe {
+            securezero(reply.as_bytes_mut());
+        }
+
+        let Some(pub_str) = pub_b64.filter(|s| !s.is_empty()) else {
+            if let Some(mut p) = priv_b64 {
+                unsafe {
+                    securezero(p.as_bytes_mut());
+                }
+            }
+            return Err(TransportError::SamProtocolError(
+                "DEST REPLY missing PUB or PRIV".to_owned(),
+            ));
+        };
+        let Some(priv_str) = priv_b64.take().filter(|s| !s.is_empty()) else {
+            return Err(TransportError::SamProtocolError(
+                "DEST REPLY missing PUB or PRIV".to_owned(),
+            ));
+        };
+
+        let local_b32 = match i2p_destination_to_b32(&pub_str) {
+            Ok(b32) => b32,
+            Err(err) => {
+                let mut p = priv_str;
+                unsafe {
+                    securezero(p.as_bytes_mut());
+                }
+                return Err(err);
+            }
+        };
+        let material = SamSessionMaterial::from_sam_base64(priv_str)?;
+        Ok((material, local_b32))
+    }
+
+    /// Connects to the local SAMv3 bridge and asks `i2pd` to generate a fresh Ed25519
+    /// (`SIGNATURE_TYPE=7`) transport destination separate from the chat identity key.
+    pub async fn generate_destination(
+        &self,
+    ) -> Result<(SamSessionMaterial, String), TransportError> {
+        let tcp = tokio::time::timeout(self.io_timeout, TcpStream::connect(self.sam_bridge))
+            .await
+            .map_err(|_| TransportError::Timeout("connecting to SAMv3 bridge"))??;
+        self.generate_destination_on_stream(tcp).await
+    }
+
     /// Performs `STREAM ACCEPT` on a dedicated SAM worker socket (zero local listening ports).
     /// Converts the peer's full I2P Base64 Destination banner (stripping optional SAM 3.2/3.3
     /// `FROM_PORT=`/`TO_PORT=` suffixes) into canonical lowercase `<52-char>.b32.i2p`.
@@ -1350,6 +1426,10 @@ impl TransportRouter {
         self.has_session.load(Ordering::SeqCst) && self.control_session.is_some()
     }
 
+    pub fn session_active_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.has_session)
+    }
+
     fn dispatch_handle(&self) -> TransportDispatchHandle {
         TransportDispatchHandle {
             config: self.config.clone(),
@@ -1544,7 +1624,10 @@ impl TransportRouter {
     /// Processes an inbound typed Bus 3 message.
     pub async fn handle_bus_message(&mut self, msg: Bus3Message) -> Result<(), TransportError> {
         match msg {
-            Bus3Message::StatusRequest => Ok(()),
+            Bus3Message::StatusRequest => {
+                let _ = self.check_control_session_alive();
+                Ok(())
+            }
             Bus3Message::StartSession(material) => {
                 let _ = self.start_sam_session(material).await?;
                 Ok(())
@@ -1577,22 +1660,37 @@ impl TransportRouter {
         &mut self,
         mut bus3_rx: mpsc::Receiver<Bus3Message>,
     ) -> Result<(), TransportError> {
-        while let Some(msg) = bus3_rx.recv().await {
-            match msg {
-                Bus3Message::QueueOutbound(packet) => {
-                    let handle = self.dispatch_handle();
-                    tokio::spawn(async move {
-                        let Ok(_permit) = handle.outbound_slots.clone().acquire_owned().await
-                        else {
-                            return;
-                        };
-                        let _ = handle.dispatch_packet(&packet).await;
-                    });
-                }
-                other => {
-                    let _ = self.handle_bus_message(other).await;
-                    if self.is_shutdown() {
+        let mut health_tick = tokio::time::interval(Duration::from_secs(5));
+        health_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                maybe_msg = bus3_rx.recv() => {
+                    let Some(msg) = maybe_msg else {
                         break;
+                    };
+                    match msg {
+                        Bus3Message::QueueOutbound(packet) => {
+                            let handle = self.dispatch_handle();
+                            tokio::spawn(async move {
+                                let Ok(_permit) = handle.outbound_slots.clone().acquire_owned().await
+                                else {
+                                    return;
+                                };
+                                let _ = handle.dispatch_packet(&packet).await;
+                            });
+                        }
+                        other => {
+                            let _ = self.handle_bus_message(other).await;
+                            if self.is_shutdown() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ = health_tick.tick() => {
+                    if self.control_session.is_some() {
+                        let _ = self.check_control_session_alive();
                     }
                 }
             }
@@ -3062,5 +3160,43 @@ mod tests {
 
         let _ = bus3_tx.send(Bus3Message::Shutdown).await;
         let _ = router_task.await;
+    }
+
+    #[tokio::test]
+    async fn sam_dest_generate_parses_b32_and_returns_session_material() {
+        let local_b64 = encode_test_i2p_base64(&test_local_dest_bytes());
+        let (client, server) = tokio::io::duplex(4096);
+
+        let server_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(server);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read hello");
+            assert!(line.starts_with("HELLO VERSION "));
+            reader
+                .get_mut()
+                .write_all(b"HELLO REPLY RESULT=OK VERSION=3.3\n")
+                .await
+                .expect("write hello reply");
+
+            line.clear();
+            reader.read_line(&mut line).await.expect("read dest gen");
+            assert_eq!(line, "DEST GENERATE SIGNATURE_TYPE=7\n");
+            let reply = format!("DEST REPLY PUB={local_b64} PRIV=MockPrivateDestBlob~-==\n");
+            reader
+                .get_mut()
+                .write_all(reply.as_bytes())
+                .await
+                .expect("write dest reply");
+        });
+
+        let driver = I2pSamDriver::new(&TransportConfig::default(), "destgen").expect("sam driver");
+        let (mut mat, b32) = driver
+            .generate_destination_on_stream(client)
+            .await
+            .expect("generate dest");
+        assert_eq!(b32, TEST_LOCAL_B32);
+        assert_eq!(mat.as_str().expect("mat str"), "MockPrivateDestBlob~-==");
+        mat.zeroize();
+        server_task.await.expect("server ok");
     }
 }

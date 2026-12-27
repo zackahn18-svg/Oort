@@ -123,6 +123,8 @@ pub enum TextKey {
     MarkUnverifiedButton,
     EmptyPeersHint,
     EmptyChatHint,
+    TunnelReadyPrefix,
+    TunnelWaitingStatus,
 }
 
 /// Returns the static localized string for `lang` and `key`.
@@ -469,6 +471,14 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
             "Selecciona o añade un par para iniciar un chat privado."
         }
         (Language::Zh, TextKey::EmptyChatHint) => "选择或添加联系人以开始私密对话。",
+
+        (Language::En, TextKey::TunnelReadyPrefix) => "My address",
+        (Language::Es, TextKey::TunnelReadyPrefix) => "Mi dirección",
+        (Language::Zh, TextKey::TunnelReadyPrefix) => "我的地址",
+
+        (Language::En, TextKey::TunnelWaitingStatus) => "Waiting for local i2pd...",
+        (Language::Es, TextKey::TunnelWaitingStatus) => "Esperando a i2pd local...",
+        (Language::Zh, TextKey::TunnelWaitingStatus) => "等待本地 i2pd...",
     }
 }
 
@@ -554,6 +564,8 @@ mod tests {
             TextKey::MarkUnverifiedButton,
             TextKey::EmptyPeersHint,
             TextKey::EmptyChatHint,
+            TextKey::TunnelReadyPrefix,
+            TextKey::TunnelWaitingStatus,
         ];
 
         for lang in Language::ALL {

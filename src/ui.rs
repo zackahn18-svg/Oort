@@ -284,6 +284,8 @@ pub struct ChatUi {
     show_my_invite: bool,
     my_destination: String,
     my_nickname: String,
+    local_destination: Option<String>,
+    last_status_poll: Instant,
     generated_invite: Option<String>,
     tamper_banner: Option<String>,
     tamper_modal: Option<TamperModalState>,
@@ -313,6 +315,8 @@ impl Default for ChatUi {
             show_my_invite: false,
             my_destination: String::new(),
             my_nickname: String::new(),
+            local_destination: None,
+            last_status_poll: Instant::now(),
             generated_invite: None,
             tamper_banner: None,
             tamper_modal: None,
@@ -381,6 +385,13 @@ impl ChatUi {
         }
 
         if matches!(self.vault_state, VaultUiState::Unlocked { .. })
+            && self.local_destination.is_none()
+            && self.last_status_poll.elapsed() >= Duration::from_secs(MESSAGE_POLL_SECS)
+        {
+            self.refresh_local_destination(bridge);
+        }
+
+        if matches!(self.vault_state, VaultUiState::Unlocked { .. })
             && self.selected_peer.is_some()
             && (self.messages_dirty
                 || self.last_message_poll.elapsed() >= Duration::from_secs(MESSAGE_POLL_SECS))
@@ -428,15 +439,37 @@ impl ChatUi {
         owner_decision
     }
 
+    fn apply_local_destination(&mut self, dest: Option<String>) {
+        if let Some(addr) = dest {
+            self.local_destination = Some(addr.clone());
+            if self.my_destination.trim().is_empty() {
+                self.my_destination = addr;
+            }
+        }
+    }
+
+    fn refresh_local_destination(&mut self, bridge: &ScreenBridge) {
+        self.last_status_poll = Instant::now();
+        if let Ok(VaultResponse::Status {
+            local_destination, ..
+        }) = bridge.vault_request(VaultRequest::Status)
+        {
+            self.apply_local_destination(local_destination);
+        }
+    }
+
     fn sync_vault_status(&mut self, bridge: &ScreenBridge) {
+        self.last_status_poll = Instant::now();
         match bridge.vault_request(VaultRequest::Status) {
             Ok(VaultResponse::Status {
                 has_vault,
                 unlocked,
                 signing_public,
                 x25519_public,
+                local_destination,
                 ..
             }) => {
+                self.apply_local_destination(local_destination);
                 if unlocked && let (Some(sig), Some(x)) = (signing_public, x25519_public) {
                     self.vault_state = VaultUiState::Unlocked {
                         signing_public: sig,
@@ -541,6 +574,7 @@ impl ChatUi {
         self.selected_peer = None;
         self.messages.clear();
         self.messages_dirty = false;
+        self.local_destination = None;
         zeroize_string(&mut self.draft);
         self.show_verification_code = false;
         self.show_add_peer = false;
@@ -633,7 +667,28 @@ impl ChatUi {
                             }
                         }
                     });
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
+                    if let Some(ref dest) = self.local_destination {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("●").size(9.5).color(DESATURATED_SAGE));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {}",
+                                    lang.text(TextKey::TunnelReadyPrefix),
+                                    short_destination(dest)
+                                ))
+                                .size(11.0)
+                                .color(CHARCOAL_SLATE),
+                            );
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(lang.text(TextKey::TunnelWaitingStatus))
+                                .size(11.0)
+                                .color(DUSTY_UMBER),
+                        );
+                    }
+                    ui.add_space(10.0);
                 }
 
                 ui.label(
@@ -1196,6 +1251,7 @@ impl ChatUi {
                         x25519_public,
                     };
                     self.refresh_contacts(bridge);
+                    self.refresh_local_destination(bridge);
                 }
                 Ok(VaultResponse::Error(err)) => self.status_error = Some(err),
                 Err(err) => self.status_error = Some(err.to_string()),
@@ -1300,6 +1356,7 @@ impl ChatUi {
                 x25519_public,
             };
             self.refresh_contacts(bridge);
+            self.refresh_local_destination(bridge);
         }
     }
 
@@ -1395,6 +1452,18 @@ impl ChatUi {
                         .strong()
                         .color(CHARCOAL_SLATE),
                 );
+                if let Some(ref dest) = self.local_destination {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}: {}",
+                            lang.text(TextKey::TunnelReadyPrefix),
+                            short_destination(dest)
+                        ))
+                        .size(11.5)
+                        .color(DESATURATED_SAGE),
+                    );
+                }
                 ui.add_space(6.0);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.my_destination)

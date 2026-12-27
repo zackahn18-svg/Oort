@@ -298,6 +298,15 @@ pub struct RatchetRecord {
     pub updated_at: i64,
 }
 
+/// Encrypted dedicated SAMv3 transport destination stored once for stable `.b32.i2p` identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransportDestinationRecord {
+    pub local_destination: String,
+    pub nonce: [u8; NONCE_LEN],
+    pub ciphertext: Vec<u8>,
+    pub created_at: i64,
+}
+
 /// Errors returned by Bus 2 storage operations.
 #[derive(Debug)]
 pub enum DbError {
@@ -424,6 +433,14 @@ impl LocalStore {
                 nonce BLOB NOT NULL,
                 ciphertext BLOB NOT NULL,
                 updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS transportdest (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1),
+                local_destination TEXT NOT NULL,
+                nonce BLOB NOT NULL,
+                ciphertext BLOB NOT NULL,
+                created_at INTEGER NOT NULL
             );
             ",
         )?;
@@ -793,6 +810,60 @@ impl LocalStore {
             });
         }
         Ok(out)
+    }
+
+    /// Stores the encrypted SAMv3 transport destination once in slot 1 (`INSERT OR IGNORE`).
+    /// Returns `true` if inserted, or `false` if a transport destination already exists.
+    pub fn insert_transport_destination_if_absent(
+        &self,
+        rec: &TransportDestinationRecord,
+    ) -> Result<bool, DbError> {
+        let changed = self.conn.execute(
+            "
+            INSERT OR IGNORE INTO transportdest
+                (slot, local_destination, nonce, ciphertext, created_at)
+            VALUES (1, ?1, ?2, ?3, ?4)
+            ",
+            params![
+                rec.local_destination,
+                rec.nonce.as_slice(),
+                rec.ciphertext,
+                rec.created_at,
+            ],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Returns the encrypted SAMv3 transport destination stored in slot 1, if present.
+    pub fn get_transport_destination(&self) -> Result<Option<TransportDestinationRecord>, DbError> {
+        let row: Option<(String, Vec<u8>, Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "
+                SELECT local_destination, nonce, ciphertext, created_at
+                FROM transportdest
+                WHERE slot = 1
+                ",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .optional()?;
+        match row {
+            Some((local_destination, raw_nonce, ciphertext, created_at)) => {
+                if ciphertext.is_empty() {
+                    return Err(DbError::CorruptRecord(
+                        "empty transport destination ciphertext",
+                    ));
+                }
+                Ok(Some(TransportDestinationRecord {
+                    local_destination,
+                    nonce: to_fixed_array::<NONCE_LEN>(&raw_nonce, "transportdest nonce length")?,
+                    ciphertext,
+                    created_at,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Updates a message's 3-stage delivery status (`Saved`, `Waiting`, `Delivered`).
@@ -1546,5 +1617,40 @@ mod tests {
         store.flush_wal().expect("flush wal");
         drop(store);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transport_destination_is_write_once_and_round_trips() {
+        let store = LocalStore::open_in_memory().expect("in-memory db");
+        assert_eq!(store.get_transport_destination().expect("empty"), None);
+
+        let first = TransportDestinationRecord {
+            local_destination: "first.b32.i2p".to_owned(),
+            nonce: [0x11; NONCE_LEN],
+            ciphertext: vec![0xAA, 0xBB, 0xCC],
+            created_at: 1_700_000_001,
+        };
+        assert!(
+            store
+                .insert_transport_destination_if_absent(&first)
+                .expect("first insert")
+        );
+
+        let second = TransportDestinationRecord {
+            local_destination: "second.b32.i2p".to_owned(),
+            nonce: [0x22; NONCE_LEN],
+            ciphertext: vec![0xDD, 0xEE],
+            created_at: 1_700_000_002,
+        };
+        assert!(
+            !store
+                .insert_transport_destination_if_absent(&second)
+                .expect("second insert ignored")
+        );
+
+        assert_eq!(
+            store.get_transport_destination().expect("get").as_ref(),
+            Some(&first)
+        );
     }
 }
