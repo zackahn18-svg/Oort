@@ -1,9 +1,11 @@
 #![allow(dead_code)]
 
 use crate::bus::{Bus4Message, Bus5Message, TransportEvent};
+use crate::config::Config;
 use crate::db::{DeliveryStatus, LocalStore, MessageRecord};
 use crate::fastops::securezero;
 use crate::guard::{GuardSupervisor, TamperDecision};
+use crate::qubes::{self, QubesRpcPipe};
 use crate::sync::{
     FriendInvite, PeerEndpoint, SignedMemberAddition, SyncEngine, invite_signing_transcript,
     member_addition_signing_transcript, validate_conversation_id,
@@ -17,6 +19,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -44,11 +47,19 @@ pub enum ProcessRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleArgs {
     pub role: ProcessRole,
+    pub role_explicit: bool,
     pub extra_in_handle: Option<usize>,
     pub extra_out_handle: Option<usize>,
+    pub qubes: bool,
+    pub qubes_caller: Option<VaultCaller>,
+    pub vault_vm: Option<String>,
+    pub print_qubes_policy: bool,
+    pub verify_release: Option<(String, String, String)>,
 }
 
-/// Parses `--role vault|network|screen` (and Windows `--ipc-in`/`--ipc-out`).
+/// Parses `--role vault|network|screen`, Windows `--ipc-in`/`--ipc-out`,
+/// Qubes split-VM flags (`--qubes`, `--qubes-caller`, `--vault-vm`, `--qubes-policy`),
+/// and offline release verification (`--verify-release <file> <sigfile> <pubkey>`).
 /// With no `--role` flag, defaults to `ProcessRole::Launcher`.
 pub fn parse_role_args<I, S>(args: I) -> Result<RoleArgs, String>
 where
@@ -57,8 +68,14 @@ where
 {
     let mut iter = args.into_iter().skip(1);
     let mut role = ProcessRole::Launcher;
+    let mut role_explicit = false;
     let mut extra_in_handle = None;
     let mut extra_out_handle = None;
+    let mut qubes = false;
+    let mut qubes_caller = None;
+    let mut vault_vm = None;
+    let mut print_qubes_policy = false;
+    let mut verify_release = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_ref() {
@@ -72,6 +89,7 @@ where
                     "screen" => ProcessRole::Screen,
                     other => return Err(format!("unknown process role: {other}")),
                 };
+                role_explicit = true;
             }
             "--ipc-in" => {
                 let value = iter
@@ -93,14 +111,60 @@ where
                     .map_err(|_| "invalid --ipc-out handle".to_owned())?;
                 extra_out_handle = Some(parsed);
             }
+            "--qubes" => {
+                qubes = true;
+            }
+            "--qubes-caller" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value after --qubes-caller".to_owned())?;
+                let caller = match value.as_ref() {
+                    "screen" => VaultCaller::Screen,
+                    "network" => VaultCaller::Network,
+                    other => return Err(format!("unknown --qubes-caller value: {other}")),
+                };
+                qubes = true;
+                qubes_caller = Some(caller);
+            }
+            "--vault-vm" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing value after --vault-vm".to_owned())?;
+                vault_vm = Some(value.as_ref().to_owned());
+            }
+            "--qubes-policy" => {
+                print_qubes_policy = true;
+            }
+            "--verify-release" => {
+                let file = iter
+                    .next()
+                    .ok_or_else(|| "missing file argument after --verify-release".to_owned())?;
+                let sig = iter.next().ok_or_else(|| {
+                    "missing signature file argument after --verify-release".to_owned()
+                })?;
+                let pubkey = iter.next().ok_or_else(|| {
+                    "missing public key argument after --verify-release".to_owned()
+                })?;
+                verify_release = Some((
+                    file.as_ref().to_owned(),
+                    sig.as_ref().to_owned(),
+                    pubkey.as_ref().to_owned(),
+                ));
+            }
             _ => {}
         }
     }
 
     Ok(RoleArgs {
         role,
+        role_explicit,
         extra_in_handle,
         extra_out_handle,
+        qubes,
+        qubes_caller,
+        vault_vm,
+        print_qubes_policy,
+        verify_release,
     })
 }
 
@@ -1710,18 +1774,74 @@ pub fn run_vault_process(args: &RoleArgs) -> io::Result<()> {
     Ok(())
 }
 
+/// Bus 1 + Bus 2 — Isolated `Vault` RPC entrypoint for Qubes OS `qrexec`.
+/// Serves exactly one caller role (`screen` or `network`) after verifying
+/// `QREXEC_REMOTE_DOMAIN` against the configured VM name.
+pub fn run_vault_qubes_process(args: &RoleArgs, config: &Config) -> io::Result<()> {
+    let caller = args.qubes_caller.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing --qubes-caller screen|network for Qubes vault mode",
+        )
+    })?;
+    let expected_vm = match caller {
+        VaultCaller::Screen => config.qubes.screen_vm.as_str(),
+        VaultCaller::Network => config.qubes.network_vm.as_str(),
+    };
+    let remote_domain = env::var("QREXEC_REMOTE_DOMAIN").ok();
+    qubes::verify_remote_domain(expected_vm, remote_domain.as_deref())
+        .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+    let vault_dir = default_vault_dir();
+    let _ = apply_role_sandbox(ProcessRole::Vault, vault_dir.as_deref());
+
+    let store = LocalStore::open_default().ok();
+    let header_path = vault_dir.map(|d| d.join(VAULT_HEADER_FILENAME));
+    let service = Arc::new(Mutex::new(VaultService::new(
+        TarpitPolicy::default(),
+        store,
+        header_path,
+    )));
+
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout().lock();
+    let _ = serve_vault_pipe(&service, caller, &mut stdin, &mut stdout);
+
+    service.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+    Ok(())
+}
+
 /// Bus 3 + Bus 4 — Isolated `Network` child process entrypoint.
 /// Holds zero vault keys and cannot open `vault.bin` or `oort.sqlite`.
 pub fn run_network_process() -> io::Result<()> {
     let vault_dir = default_vault_dir();
     let _ = apply_role_sandbox(ProcessRole::Network, vault_dir.as_deref());
+    run_network_loop(io::stdin(), io::stdout())
+}
 
+/// Bus 3 + Bus 4 — Isolated `Network` entrypoint for Qubes OS `qrexec`.
+/// Connects to the Vault qube over `qrexec-client-vm` before applying the sandbox.
+pub fn run_network_qubes_process(args: &RoleArgs, config: &Config) -> io::Result<()> {
+    let rpc = QubesRpcPipe::connect(
+        &config.qubes,
+        args.vault_vm.as_deref(),
+        VaultCaller::Network,
+    )
+    .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+    let (reader, writer, _guard) = rpc.into_parts()?;
+
+    let vault_dir = default_vault_dir();
+    let _ = apply_role_sandbox(ProcessRole::Network, vault_dir.as_deref());
+    run_network_loop(reader, writer)
+}
+
+fn run_network_loop<R: Read + Send + 'static, W: Write>(
+    mut reader: R,
+    mut writer: W,
+) -> io::Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-
-    let mut stdin = io::stdin();
-    let mut stdout = io::stdout();
 
     rt.block_on(async move {
         let (bus2_tx, mut bus2_rx) = mpsc::channel(64);
@@ -1734,7 +1854,7 @@ pub fn run_network_process() -> io::Result<()> {
         thread::Builder::new()
             .name("oortnetpipe".to_owned())
             .spawn(move || {
-                while let Ok(Some(_raw)) = read_frame(&mut stdin) {
+                while let Ok(Some(_raw)) = read_frame(&mut reader) {
                     // Vault responses are consumed synchronously when requests are sent.
                 }
                 let _ = eof_tx.blocking_send(());
@@ -1762,7 +1882,7 @@ pub fn run_network_process() -> io::Result<()> {
                         })
                         .encode()
                         {
-                            let _ = write_frame(&mut stdout, &encoded);
+                            let _ = write_frame(&mut writer, &encoded);
                         }
                     }
                 }
@@ -1783,11 +1903,19 @@ pub fn run_network_process() -> io::Result<()> {
     Ok(())
 }
 
+enum ScreenVaultPipe {
+    Local {
+        reader: io::Stdin,
+        writer: io::Stdout,
+    },
+    Qubes(Option<QubesRpcPipe>),
+}
+
 /// Pipe handles held inside the isolated `Screen` process (Bus 5).
 /// Contains zero secret keys, zero network sockets, and zero direct vault file access.
 pub struct ScreenBridge {
-    vault_pipe: Mutex<(io::Stdin, io::Stdout)>,
-    launcher_tx: Mutex<File>,
+    vault_pipe: Mutex<ScreenVaultPipe>,
+    launcher_tx: Option<Mutex<File>>,
     control_rx: mpsc::Receiver<Bus5Message>,
 }
 
@@ -1819,9 +1947,51 @@ impl ScreenBridge {
             })?;
 
         Ok(Self {
-            vault_pipe: Mutex::new((io::stdin(), io::stdout())),
-            launcher_tx: Mutex::new(launcher_tx_file),
+            vault_pipe: Mutex::new(ScreenVaultPipe::Local {
+                reader: io::stdin(),
+                writer: io::stdout(),
+            }),
+            launcher_tx: Some(Mutex::new(launcher_tx_file)),
             control_rx: ctrl_rx,
+        })
+    }
+
+    /// Initializes `Screen` for Qubes OS split-VM mode by connecting to the Vault qube
+    /// over `qrexec-client-vm` before applying the local `Screen` sandbox and running a
+    /// startup integrity audit.
+    pub fn init_qubes(args: &RoleArgs, config: &Config) -> io::Result<Self> {
+        let rpc =
+            QubesRpcPipe::connect(&config.qubes, args.vault_vm.as_deref(), VaultCaller::Screen)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+
+        let vault_dir = default_vault_dir();
+        let _ = apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref());
+
+        let (bus1_tx, _bus1_rx) = mpsc::channel(4);
+        let (bus2_tx, _bus2_rx) = mpsc::channel(4);
+        let (bus3_tx, _bus3_rx) = mpsc::channel(4);
+        let (bus5_tx, bus5_rx) = mpsc::channel(8);
+        let severed = Arc::new(AtomicBool::new(false));
+        let severed_flag = Arc::clone(&severed);
+        let mut guard = GuardSupervisor::new(bus1_tx, bus2_tx, bus3_tx, bus5_tx)
+            .with_vault_process_killer(move || {
+                severed_flag.store(true, Ordering::SeqCst);
+                true
+            });
+        let _ = guard.run_audit_once();
+        drop(guard);
+
+        let pipe = if severed.load(Ordering::SeqCst) {
+            drop(rpc);
+            ScreenVaultPipe::Qubes(None)
+        } else {
+            ScreenVaultPipe::Qubes(Some(rpc))
+        };
+
+        Ok(Self {
+            vault_pipe: Mutex::new(pipe),
+            launcher_tx: None,
+            control_rx: bus5_rx,
         })
     }
 
@@ -1830,26 +2000,52 @@ impl ScreenBridge {
     }
 
     pub fn send_owner_decision(&self, decision: TamperDecision) -> io::Result<()> {
+        let Some(ref launcher_tx) = self.launcher_tx else {
+            return Ok(());
+        };
         let bytes = ControlMessage::OwnerDecision(decision).encode()?;
-        let mut tx = self.launcher_tx.lock().unwrap_or_else(|e| e.into_inner());
+        let mut tx = launcher_tx.lock().unwrap_or_else(|e| e.into_inner());
         write_frame(&mut *tx, &bytes)
     }
 
     pub fn send_closing(&self) {
-        if let Ok(bytes) = ControlMessage::ScreenClosing.encode() {
-            let mut tx = self.launcher_tx.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = write_frame(&mut *tx, &bytes);
+        if let Some(ref launcher_tx) = self.launcher_tx {
+            if let Ok(bytes) = ControlMessage::ScreenClosing.encode() {
+                let mut tx = launcher_tx.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = write_frame(&mut *tx, &bytes);
+            }
+        } else if let Ok(bytes) = VaultRequest::Shutdown.encode() {
+            let mut guard = self.vault_pipe.lock().unwrap_or_else(|e| e.into_inner());
+            if let ScreenVaultPipe::Qubes(Some(rpc)) = &mut *guard {
+                if let Ok((_, writer)) = rpc.reader_writer_mut() {
+                    let _ = write_frame(writer, &bytes);
+                }
+            }
         }
     }
 
-    /// Sends a single allowlisted `VaultRequest` directly to the `Vault` child process.
+    /// Sends a single allowlisted `VaultRequest` directly to the `Vault` process (or Vault qube).
     pub fn vault_request(&self, req: VaultRequest) -> io::Result<VaultResponse> {
         let encoded = req.encode()?;
         let mut guard = self.vault_pipe.lock().unwrap_or_else(|e| e.into_inner());
-        write_frame(&mut guard.1, &encoded)?;
-        let raw = read_frame(&mut guard.0)?.ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "vault process closed pipe")
-        })?;
+        let raw = match &mut *guard {
+            ScreenVaultPipe::Local { reader, writer } => {
+                write_frame(writer, &encoded)?;
+                read_frame(reader)?
+            }
+            ScreenVaultPipe::Qubes(Some(rpc)) => {
+                let (reader, writer) = rpc.reader_writer_mut()?;
+                write_frame(writer, &encoded)?;
+                read_frame(reader)?
+            }
+            ScreenVaultPipe::Qubes(None) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "qrexec vault pipe closed",
+                ));
+            }
+        }
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "vault process closed pipe"))?;
         VaultResponse::decode(&raw)
     }
 }
@@ -2348,5 +2544,68 @@ mod tests {
         assert_eq!(6 + 1 + f[6].jt as usize, 8); // AF_INET6 -> ERRNO(EPERM)
         assert_eq!(f[7].k, 0x7fff_0000);
         assert_eq!(f[8].k, 0x0005_0001);
+    }
+
+    #[test]
+    fn parse_role_args_supports_qubes_and_verify_flags() {
+        let default = parse_role_args(["oort"]).expect("default args");
+        assert_eq!(default.role, ProcessRole::Launcher);
+        assert!(!default.role_explicit);
+        assert!(!default.qubes);
+        assert_eq!(default.qubes_caller, None);
+        assert_eq!(default.vault_vm, None);
+        assert!(!default.print_qubes_policy);
+        assert_eq!(default.verify_release, None);
+
+        let vault_screen = parse_role_args([
+            "oort",
+            "--role",
+            "vault",
+            "--qubes-caller",
+            "screen",
+            "--vault-vm",
+            "vaultbox",
+        ])
+        .expect("vault screen args");
+        assert_eq!(vault_screen.role, ProcessRole::Vault);
+        assert!(vault_screen.role_explicit);
+        assert!(vault_screen.qubes);
+        assert_eq!(vault_screen.qubes_caller, Some(VaultCaller::Screen));
+        assert_eq!(vault_screen.vault_vm.as_deref(), Some("vaultbox"));
+
+        let vault_net = parse_role_args([
+            "oort",
+            "--role",
+            "vault",
+            "--qubes",
+            "--qubes-caller",
+            "network",
+        ])
+        .expect("vault network args");
+        assert_eq!(vault_net.qubes_caller, Some(VaultCaller::Network));
+
+        let policy = parse_role_args(["oort", "--qubes-policy"]).expect("policy flag");
+        assert!(policy.print_qubes_policy);
+
+        let verify = parse_role_args([
+            "oort",
+            "--verify-release",
+            "checksums.b3",
+            "checksums.b3.sig",
+            "releasekey.pub",
+        ])
+        .expect("verify args");
+        assert_eq!(
+            verify.verify_release,
+            Some((
+                "checksums.b3".to_owned(),
+                "checksums.b3.sig".to_owned(),
+                "releasekey.pub".to_owned()
+            ))
+        );
+
+        assert!(parse_role_args(["oort", "--qubes-caller", "dom0"]).is_err());
+        assert!(parse_role_args(["oort", "--vault-vm"]).is_err());
+        assert!(parse_role_args(["oort", "--verify-release", "a", "b"]).is_err());
     }
 }

@@ -15,6 +15,12 @@ const MIN_TUNNEL_HOPS: u8 = 1;
 const MAX_TUNNEL_HOPS: u8 = 6;
 const DEFAULT_ANIMATION_INTENSITY: u8 = 100;
 const MAX_ANIMATION_INTENSITY: u8 = 100;
+const DEFAULT_QUBES_VAULT_VM: &str = "oortvault";
+const DEFAULT_QUBES_SCREEN_VM: &str = "oortgui";
+const DEFAULT_QUBES_NETWORK_VM: &str = "oortnet";
+const DEFAULT_QUBES_SCREEN_SERVICE: &str = "oort.VaultScreen";
+const DEFAULT_QUBES_NETWORK_SERVICE: &str = "oort.VaultNetwork";
+const DEFAULT_QUBES_CLIENT_PATH: &str = "/usr/bin/qrexec-client-vm";
 
 /// Top-level user configuration stored in `config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,6 +29,7 @@ pub struct Config {
     pub language: Language,
     pub ui: UiConfig,
     pub transport: TransportConfig,
+    pub qubes: QubesConfig,
 }
 
 impl Default for Config {
@@ -31,6 +38,7 @@ impl Default for Config {
             language: Language::En,
             ui: UiConfig::default(),
             transport: TransportConfig::default(),
+            qubes: QubesConfig::default(),
         }
     }
 }
@@ -69,6 +77,33 @@ impl Default for TransportConfig {
             fail_closed: true,
             sam_address: DEFAULT_SAM_ADDRESS.to_owned(),
             tunnel_hops: DEFAULT_TUNNEL_HOPS,
+        }
+    }
+}
+
+/// Optional Qubes OS split-VM `qrexec` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QubesConfig {
+    pub enabled: bool,
+    pub vault_vm: String,
+    pub screen_vm: String,
+    pub network_vm: String,
+    pub screen_service: String,
+    pub network_service: String,
+    pub qrexec_client_path: String,
+}
+
+impl Default for QubesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            vault_vm: DEFAULT_QUBES_VAULT_VM.to_owned(),
+            screen_vm: DEFAULT_QUBES_SCREEN_VM.to_owned(),
+            network_vm: DEFAULT_QUBES_NETWORK_VM.to_owned(),
+            screen_service: DEFAULT_QUBES_SCREEN_SERVICE.to_owned(),
+            network_service: DEFAULT_QUBES_NETWORK_SERVICE.to_owned(),
+            qrexec_client_path: DEFAULT_QUBES_CLIENT_PATH.to_owned(),
         }
     }
 }
@@ -174,6 +209,24 @@ impl Config {
         if self.transport.sam_address.trim().is_empty() {
             self.transport.sam_address = DEFAULT_SAM_ADDRESS.to_owned();
         }
+        if self.qubes.vault_vm.trim().is_empty() {
+            self.qubes.vault_vm = DEFAULT_QUBES_VAULT_VM.to_owned();
+        }
+        if self.qubes.screen_vm.trim().is_empty() {
+            self.qubes.screen_vm = DEFAULT_QUBES_SCREEN_VM.to_owned();
+        }
+        if self.qubes.network_vm.trim().is_empty() {
+            self.qubes.network_vm = DEFAULT_QUBES_NETWORK_VM.to_owned();
+        }
+        if self.qubes.screen_service.trim().is_empty() {
+            self.qubes.screen_service = DEFAULT_QUBES_SCREEN_SERVICE.to_owned();
+        }
+        if self.qubes.network_service.trim().is_empty() {
+            self.qubes.network_service = DEFAULT_QUBES_NETWORK_SERVICE.to_owned();
+        }
+        if self.qubes.qrexec_client_path.trim().is_empty() {
+            self.qubes.qrexec_client_path = DEFAULT_QUBES_CLIENT_PATH.to_owned();
+        }
     }
 }
 
@@ -189,6 +242,13 @@ mod tests {
         assert!(config.transport.fail_closed);
         assert_eq!(config.transport.sam_address, "127.0.0.1:7656");
         assert_eq!(config.transport.tunnel_hops, 2);
+        assert!(!config.qubes.enabled);
+        assert_eq!(config.qubes.vault_vm, "oortvault");
+        assert_eq!(config.qubes.screen_vm, "oortgui");
+        assert_eq!(config.qubes.network_vm, "oortnet");
+        assert_eq!(config.qubes.screen_service, "oort.VaultScreen");
+        assert_eq!(config.qubes.network_service, "oort.VaultNetwork");
+        assert_eq!(config.qubes.qrexec_client_path, "/usr/bin/qrexec-client-vm");
     }
 
     #[test]
@@ -207,9 +267,37 @@ tunnel_hops = 0
         assert_eq!(parsed.ui.animation_intensity, 100);
         assert!(parsed.transport.fail_closed);
         assert_eq!(parsed.transport.tunnel_hops, 1);
+        assert!(!parsed.qubes.enabled);
+        assert_eq!(parsed.qubes.vault_vm, "oortvault");
 
         let encoded = parsed.to_toml_string().expect("serialize config");
         let reparsed = Config::from_toml_str(&encoded).expect("reparse config");
+        assert_eq!(parsed, reparsed);
+    }
+
+    #[test]
+    fn qubes_config_round_trips_and_sanitizes_empty_fields() {
+        let raw = r#"
+[qubes]
+enabled = true
+vault_vm = "vaultbox"
+screen_vm = "   "
+network_vm = "netbox"
+screen_service = ""
+network_service = "oort.NetSvc"
+qrexec_client_path = "   "
+"#;
+        let parsed = Config::from_toml_str(raw).expect("valid qubes config");
+        assert!(parsed.qubes.enabled);
+        assert_eq!(parsed.qubes.vault_vm, "vaultbox");
+        assert_eq!(parsed.qubes.screen_vm, "oortgui");
+        assert_eq!(parsed.qubes.network_vm, "netbox");
+        assert_eq!(parsed.qubes.screen_service, "oort.VaultScreen");
+        assert_eq!(parsed.qubes.network_service, "oort.NetSvc");
+        assert_eq!(parsed.qubes.qrexec_client_path, "/usr/bin/qrexec-client-vm");
+
+        let encoded = parsed.to_toml_string().expect("serialize qubes config");
+        let reparsed = Config::from_toml_str(&encoded).expect("reparse qubes config");
         assert_eq!(parsed, reparsed);
     }
 }

@@ -51,7 +51,7 @@ pub const DEFAULT_MAX_DIRECT_RETRY_ATTEMPTS: u32 = 6;
 pub const DEFAULT_SYNC_INTERVAL_SECS: u64 = 90;
 pub const DEFAULT_SYNC_JITTER_SECS: u64 = 30;
 
-/// 64 distinct nature/astronomy emojis (6 bits each -> 24-bit visual verification).
+/// 64 distinct nature/astronomy emojis (6 bits each -> 96-bit visual verification across 16 emojis).
 const FINGERPRINT_EMOJIS: [&str; 64] = [
     "🪐", "☄️", "🌙", "⭐", "🌟", "🌑", "🌕", "🌍", "🌋", "🏔️", "🌲", "🌳", "🌴", "🌵", "🌾", "🌿",
     "🍀", "🍁", "🍂", "🍄", "🌰", "🌸", "🌻", "🌼", "🌷", "🌱", "🪨", "🐚", "🌊", "💧", "❄️", "🔥",

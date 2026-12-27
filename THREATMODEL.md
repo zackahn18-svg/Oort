@@ -35,6 +35,9 @@ Inside `src/transport.rs`, Oort also has one small, separate SHA-256 helper (`i2
 - **Someone reading your drive while Oort is locked:** Both messages and contacts are saved encrypted inside `oort.sqlite` with `0600` file permissions on Unix/macOS.
 - **Basic tampering while Oort is running:** Bus 0 (`Launcher`) checks Oort's own environment variables, debugger flag (in release builds), and executable hash. On an alert it kills and reaps the `Vault` and `Network` processes, wipes keys out of RAM, and asks you before deleting any file. If termination could not be confirmed, the warning tells you honestly.
 
+- **Tampered or fake release downloads:** Tagged releases (`v*`) sign the `checksums.b3` file with Ristretto255 + BLAKE3 Schnorr (no GPG, RSA, or SHA-2). Check `checksums.b3.sig` offline using `oort --verify-release` or `oortsign verify` against a known `releasekey.pub`.
+- **Optional Qubes OS split-VM isolation:** When enabled (`[qubes]` in `config.toml` or `--qubes`), Oort runs Vault (`oortvault`), Network (`oortnet`), and Screen (`oortgui`) in separate Qubes VMs connected only through `qrexec` services (`oort.VaultScreen` and `oort.VaultNetwork`). The Vault qube checks `QREXEC_REMOTE_DOMAIN` before answering any request. Run `oort --qubes-policy` to print the dom0 policy and wrapper scripts.
+
 ## What Oort Cannot Stop
 - **Malware or an attacker already on your computer** while the vault is unlocked (they can read your screen, keystrokes, or memory).
 - **Someone watching both ends of the network at the same time** (both your connection and your friend's connection) to guess who is talking from timing and packet flow.
@@ -45,5 +48,6 @@ Inside `src/transport.rs`, Oort also has one small, separate SHA-256 helper (`i2
 ## What You Should Do
 - Use a long, unique passphrase.
 - Check the 16-emoji code or 60-digit safety number with each friend using a second way you already trust.
+- Verify release downloads offline with `oort --verify-release checksums.b3 checksums.b3.sig releasekey.pub` before running them.
 - Keep your device and `i2pd` / Tor router updated.
 - Remember that Oort never deletes your files without your confirmation.

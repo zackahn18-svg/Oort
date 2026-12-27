@@ -38,12 +38,12 @@ Oort’s architecture is structured like a classical four-column (tetrastyle) pa
 	•	Low-Level Operations (fastops.rs): Inline assembly (std::arch::asm!) supporting both aarch64 (Apple Silicon) and x86_64 (with pure-Rust volatile fallbacks) for deterministic RAM key zeroing (securezero) and constant-time comparisons.
 	•	Target Platforms & Build Pipeline:
 	◦	Initial development on macOS (local cargo check only to keep laptop heat/RAM low).
-	◦	Automated cross-platform release builds via GitHub Actions: macOS (.dmg wrapping Oort.app), Fedora (native .rpm via cargo-generate-rpm), Debian/Ubuntu (.deb via cargo-deb), and Windows (.exe), verified with BLAKE3 (b3sum) release checksums.
+	◦	Automated cross-platform release builds via GitHub Actions: macOS (.dmg wrapping Oort.app), Fedora (native .rpm via cargo-generate-rpm), Debian/Ubuntu (.deb via cargo-deb), and Windows (.exe), verified with BLAKE3 (b3sum) release checksums and signed on tagged (`v*`) releases with Ristretto255 + BLAKE3 Schnorr (`sign/` / `oortsign`, producing `checksums.b3.sig` and `releasekey.pub`, verifiable offline via `oort --verify-release` or `oortsign verify`).
 
 
 
 4. 4-Process Isolation & Numbered Bus Architecture (Bus 0–Bus 5)
-All internal components are separated into six numbered compartments running across four isolated OS processes connected by direct OS pipes (`src/ipc.rs`, ready to map to Qubes OS `qrexec` split-VM pipes in Milestone 6):
+All internal components are separated into six numbered compartments running across four isolated OS processes connected by direct OS pipes (`src/ipc.rs`). On Qubes OS (`src/qubes.rs`), the same `OIPC` framed protocol runs across separate VMs over `qrexec-client-vm` (`oort.VaultScreen` and `oort.VaultNetwork`) with strict `QREXEC_REMOTE_DOMAIN` caller checks, configurable under `[qubes]` in `config.toml`, `--qubes`, and `--qubes-policy`:
 	•	Launcher process (Bus 0 — guard.rs): Starts the other three processes and relays zero chat or vault messages. Monitors self-process integrity (DYLD_INSERT_LIBRARIES/LD_PRELOAD, own binary BLAKE3 hash, release-build debugger flag), kills and reaps the Vault process on any tamper alert, and displays the user-confirmed emergency wipe prompt on Screen.
 	•	Vault process (Bus 1 — vault.rs & Bus 2 — db.rs): Offline cryptographic and encrypted SQLite process with zero network access (OS sandboxed). Holds unlocked Ristretto255, X25519, and ChaCha20-Poly1305 keys in RAM, runs the per-peer X25519 + BLAKE3 Double Ratchet for 1:1 forward secrecy (wiping old message keys after every message), handles Argon2id progressive memory-hardening tarpits plus optional local TOTP/keyfile MFA, and accepts only a strict size-bounded allowlist of requests (`VaultRequest`). Vault never returns secret keys and never signs arbitrary bytes.
 	•	Network process (Bus 3 — transport.rs & Bus 4 — sync.rs): Handles i2pd (SAMv3), optional Tor, fixed-size padded gossip sync, and asymmetric TCP drip-feed tarpits. Restricted to loopback router ports and blocked from vault files; never receives raw keys or plaintext messages.
@@ -83,4 +83,4 @@ All internal components are separated into six numbered compartments running acr
 	•	Milestone 3: Bus 5 Ochre-Tinted Stone egui chat UI, damped spring physics, Animation Intensity slider, and the Four-Column Pantheon viewer.
 	•	Milestone 4: Bus 3 & Bus 4 i2pd SAMv3 P2P messaging, one-click invites, and serverless BLAKE3 group gossip sync.
 	•	Milestone 5: 5-second native `wgpu` high-poly 3D nighttime mangrove river & torch-lit stilt house intro (engine.rs & intro.rs) with zero text/branding overlays, and Bus 0 tamper-detection modal.
-	•	Milestone 6: Cross-platform GitHub Actions packaging (.dmg, .rpm, .deb, .exe with b3sum checksums) and native Qubes OS qrexec multi-VM split mode.
+	•	Milestone 6: Cross-platform GitHub Actions packaging (.dmg, .rpm, .deb, .exe with b3sum checksums and Ristretto255-BLAKE3 release signing via `oortsign`) and native Qubes OS qrexec multi-VM split mode (`src/qubes.rs`).
