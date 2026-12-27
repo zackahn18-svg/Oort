@@ -2205,9 +2205,11 @@ mod tests {
             let mut send = false;
             events.insert(0, Event::ModifiersChanged(modifiers));
             let input = egui::RawInput { events, ..Default::default() };
-            let output = ctx.run_ui(input, |ui| {
+            let mut output = ctx.run_ui(input, |ui| {
                 send |= chat.composer(ui, Language::En, "fern", 360.0).1;
             });
+            // Headless test: no renderer to consume font atlas uploads.
+            output.textures_delta.clear();
             (chat.draft.clone(), send, output.platform_output.commands)
         };
         frame(vec![], Modifiers::NONE);
