@@ -23,7 +23,8 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Check UI, intro and direct message persistence
-        run: cargo test --bin oort -- ui::tests:: intro::tests:: send_direct_message_persists
+        run: |
+          cargo test --bin oort -- ui::tests:: intro::tests:: send_direct_message_persists
       - name: Check delivery acknowledgments with a local test router
         timeout-minutes: 2
         run: cargo test --bin oort -- samv3_session_outbound_explicit_ack_and_bus4_routing
