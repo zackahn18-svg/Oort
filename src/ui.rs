@@ -9,18 +9,18 @@ use crate::vault::PeerIdentity;
 use eframe::egui;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-// Ochre-Tinted Stone color palette (SPEC.md Section 5).
-pub const OCHRE_STONE: egui::Color32 = egui::Color32::from_rgb(0xD6, 0xCF, 0xC2);
-pub const WEATHERED_SANDSTONE: egui::Color32 = egui::Color32::from_rgb(0xC8, 0xC0, 0xB2);
-pub const CHALK_PEBBLE: egui::Color32 = egui::Color32::from_rgb(0xEA, 0xE5, 0xDC);
-pub const MUTED_CLAY_OCHRE: egui::Color32 = egui::Color32::from_rgb(0x8F, 0x7A, 0x5B);
-pub const CLAY_OCHRE_WARM: egui::Color32 = egui::Color32::from_rgb(0xA3, 0x8D, 0x6B);
-pub const WARM_CREAM: egui::Color32 = egui::Color32::from_rgb(0xFA, 0xF8, 0xF5);
-pub const CHARCOAL_SLATE: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x29, 0x26);
-pub const DUSTY_UMBER: egui::Color32 = egui::Color32::from_rgb(0x6E, 0x68, 0x5F);
-pub const DESATURATED_SAGE: egui::Color32 = egui::Color32::from_rgb(0x5E, 0x7D, 0x68);
-pub const SAGE_SOFT: egui::Color32 = egui::Color32::from_rgb(0x6D, 0x8E, 0x77);
-pub const MUTED_TERRACOTTA: egui::Color32 = egui::Color32::from_rgb(0xB8, 0x5D, 0x4F);
+// Riverbank palette: parchment, mist, evergreen and apricot.
+pub const OCHRE_STONE: egui::Color32 = egui::Color32::from_rgb(0xfa, 0xf8, 0xf0);
+pub const WEATHERED_SANDSTONE: egui::Color32 = egui::Color32::from_rgb(0xe4, 0xf1, 0xe9);
+pub const CHALK_PEBBLE: egui::Color32 = egui::Color32::from_rgb(0xff, 0xff, 0xff);
+pub const MUTED_CLAY_OCHRE: egui::Color32 = egui::Color32::from_rgb(0x12, 0x64, 0x5a);
+pub const CLAY_OCHRE_WARM: egui::Color32 = egui::Color32::from_rgb(0x22, 0x78, 0x68);
+pub const WARM_CREAM: egui::Color32 = egui::Color32::from_rgb(0xff, 0xfd, 0xf7);
+pub const CHARCOAL_SLATE: egui::Color32 = egui::Color32::from_rgb(0x16, 0x39, 0x34);
+pub const DUSTY_UMBER: egui::Color32 = egui::Color32::from_rgb(0x45, 0x67, 0x5f);
+pub const DESATURATED_SAGE: egui::Color32 = egui::Color32::from_rgb(0x35, 0x62, 0x45);
+pub const SAGE_SOFT: egui::Color32 = egui::Color32::from_rgb(0x42, 0x72, 0x56);
+pub const MUTED_TERRACOTTA: egui::Color32 = egui::Color32::from_rgb(0xa4, 0x38, 0x31);
 
 const SPRING_STIFFNESS: f32 = 220.0;
 const SPRING_DAMPING: f32 = 18.0;
@@ -173,6 +173,77 @@ fn contact_id_from_signing_key(signing_public: &[u8; 32]) -> String {
     encode_hex(&signing_public[..16])
 }
 
+fn words(lang: Language, en: &'static str, es: &'static str, zh: &'static str) -> &'static str {
+    match lang {
+        Language::En => en,
+        Language::Es => es,
+        Language::Zh => zh,
+    }
+}
+
+// A small illustrated riverbank. Draw at the actual panel size, including on HiDPI displays.
+fn river(ui: &mut egui::Ui, height: f32, motion: f32) {
+    use egui::{Color32 as C, Stroke, pos2, vec2};
+    let w = ui.available_width();
+    let (r, _) = ui.allocate_exact_size(vec2(w, height), egui::Sense::hover());
+    let p = ui.painter_at(r);
+    let t = ui.input(|i| i.time) as f32 * motion;
+    let at = |x: f32, y: f32| pos2(r.left() + x * w, r.top() + y * height);
+    let sun = C::from_rgb(255, 181, 92);
+    let teal = C::from_rgb(29, 106, 99);
+    let deep = C::from_rgb(22, 73, 71);
+    p.rect_filled(r, 18.0, C::from_rgb(255, 234, 205));
+    let center = at(0.66, 0.40 + 0.016 * (t * 0.7).sin());
+    p.circle_filled(center, height * 0.32, C::from_rgb(255, 220, 170));
+    p.circle_filled(center, height * 0.24, sun);
+    for (x,y,rad,col) in [(0.12,1.46,1.2,C::from_rgb(144,195,161)),
+        (0.87,1.39,1.06,C::from_rgb(107,180,157)),(0.25,1.34,0.92,teal)] {
+        p.circle_filled(at(x,y), height * rad, col);
+    }
+    p.rect_filled(egui::Rect::from_min_max(at(0.0,0.61),r.max), 0.0, C::from_rgb(168,222,211));
+    for i in 0..14 {
+        let k = i as f32;
+        let point = at(0.66 + 0.024 * (k * 2.1 + t).sin(), 0.63 + k * 0.027);
+        let dx = vec2((0.15 - k * 0.009) * height, 0.0);
+        p.line_segment([point-dx,point+dx],Stroke::new(2.1, C::from_rgb(255,242,192)));
+    }
+    for side in [0.0,1.0] {
+        for j in 0..17 {
+            let k = j as f32;
+            let x = side + (1.0 - 2.0 * side) * k * 0.011;
+            let a = at(x,1.04);
+            let b = at(x + 0.04*(2.4*k).sin() + 0.009*(t+k).cos(),
+                0.53 + k*0.025 + 0.13*(k*1.7).cos());
+            p.line_segment([a,b], Stroke::new(4.0, if j%2==0 {deep} else {teal}));
+            if j%4==0 { p.circle_filled(b,4.0,sun); }
+        }
+    }
+    // A pair of bobbing birds with independent phases and occasional blinks.
+    for (x,scale,d) in [(0.36,1.0,1.0),(0.48,0.72,-1.0)] {
+        let u = height * scale;
+        let c = at(x,0.73 + 0.016*(t*2.1+d).sin());
+        let q = |a:f32,b:f32| c + vec2(d*a*u,b*u);
+        p.line_segment([q(-0.15,0.09),q(0.12,0.09)],Stroke::new(2.0,teal));
+        p.circle_filled(q(0.0,-0.01),0.093*u,WARM_CREAM);
+        p.circle_filled(q(0.056,-0.1),0.068*u,deep);
+        p.line_segment([q(0.116,-0.092),q(0.16,-0.084)],Stroke::new(u*0.035,sun));
+        if (t+d).rem_euclid(4.0)>0.12 {
+            p.circle_filled(q(0.084,-0.114),0.012*u,C::WHITE);
+        }
+        p.line_segment([q(-0.09,-0.037),q(-0.01,0.0)],Stroke::new(u*0.067,teal));
+    }
+}
+
+fn avatar(ui: &mut egui::Ui, name: &str) {
+    let (r,_) = ui.allocate_exact_size(egui::vec2(32.0,32.0),egui::Sense::hover());
+    let colors = [0xffd59d_u32, 0xb4ead5, 0xe3d7ff, 0xffcbbd];
+    let [_,red,green,blue] = colors[name.bytes().fold(0usize,|a,b|a + b as usize)%4].to_be_bytes();
+    ui.painter().circle_filled(r.center(),16.0,egui::Color32::from_rgb(red,green,blue));
+    ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,
+        name.trim().chars().next().unwrap_or('•').to_uppercase().to_string(),
+        egui::FontId::proportional(16.0),CHARCOAL_SLATE);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveView {
     Chat,
@@ -263,6 +334,10 @@ struct TamperModalState {
 /// Bus 5 — Presentation & Motion state.
 /// Isolated from cryptography (Bus 1), database handles (Bus 2), and networking (Bus 3).
 pub struct ChatUi {
+    remember_name: bool,
+    focus_chat: bool,
+    search: String,
+    drafts: std::collections::HashMap<String,String>,
     active_view: ActiveView,
     vault_state: VaultUiState,
     passphrase_input: String,
@@ -294,6 +369,10 @@ pub struct ChatUi {
 impl Default for ChatUi {
     fn default() -> Self {
         Self {
+            remember_name: false,
+            focus_chat: false,
+            search: String::new(),
+            drafts: Default::default(),
             active_view: ActiveView::Chat,
             vault_state: VaultUiState::Checking,
             passphrase_input: String::new(),
@@ -333,10 +412,11 @@ impl ChatUi {
         visuals.override_text_color = Some(CHARCOAL_SLATE);
         visuals.widgets.noninteractive.bg_fill = WEATHERED_SANDSTONE;
         visuals.widgets.inactive.bg_fill = CHALK_PEBBLE;
-        visuals.widgets.hovered.bg_fill = CHALK_PEBBLE;
-        visuals.widgets.active.bg_fill = MUTED_CLAY_OCHRE;
-        visuals.selection.bg_fill = MUTED_CLAY_OCHRE;
-        visuals.selection.stroke = egui::Stroke::new(1.0, WARM_CREAM);
+        visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(201,235,220);
+        visuals.widgets.active.bg_fill = WEATHERED_SANDSTONE;
+
+        visuals.selection.bg_fill = egui::Color32::from_rgb(255,198,112);
+        visuals.selection.stroke = egui::Stroke::new(1.5, CHARCOAL_SLATE);
         ctx.set_visuals(visuals);
     }
 
@@ -381,6 +461,8 @@ impl ChatUi {
         }
 
         if matches!(self.vault_state, VaultUiState::Checking) {
+            self.my_nickname = config.ui.display_name.clone();
+            self.remember_name = !self.my_nickname.is_empty();
             self.sync_vault_status(bridge);
         }
 
@@ -401,7 +483,13 @@ impl ChatUi {
 
         let lang = config.language;
 
-        self.render_sidebar(ui, lang, time_secs, intensity, bridge);
+        if matches!(self.vault_state, VaultUiState::Unlocked { .. }) {
+            self.render_sidebar(ui, lang, time_secs, intensity, bridge);
+            if matches!(self.vault_state, VaultUiState::Locked) {
+                self.my_nickname = config.ui.display_name.clone();
+                self.remember_name = !self.my_nickname.is_empty();
+            }
+        }
 
         if let Some(reason) = self.tamper_banner.clone() {
             self.render_tamper_banner(ui, &reason);
@@ -410,10 +498,10 @@ impl ChatUi {
         match self.active_view {
             ActiveView::Chat => match self.vault_state {
                 VaultUiState::Checking | VaultUiState::NeedsSetup => {
-                    self.render_vault_setup_view(ui, lang, bridge);
+                    self.render_vault_setup_view(ui, lang, bridge, config, intensity);
                 }
                 VaultUiState::Locked => {
-                    self.render_vault_unlock_view(ui, lang, bridge);
+                    self.render_vault_unlock_view(ui, lang, bridge, config, intensity);
                 }
                 VaultUiState::TotpBackup { .. } => {
                     self.render_totp_backup_view(ui, lang, bridge);
@@ -570,6 +658,12 @@ impl ChatUi {
     }
 
     fn clear_unlocked_state(&mut self) {
+        for draft in self.drafts.values_mut() { zeroize_string(draft); }
+        self.drafts.clear();
+        self.search.clear();
+        self.my_destination.clear();
+        self.active_view = ActiveView::Chat;
+        self.focus_chat = false;
         self.peers.clear();
         self.selected_peer = None;
         self.messages.clear();
@@ -593,7 +687,8 @@ impl ChatUi {
         bridge: &ScreenBridge,
     ) {
         let is_unlocked = matches!(self.vault_state, VaultUiState::Unlocked { .. });
-        let mut lock_clicked = false;
+        let mut lock_clicked = !self.has_pending_tamper_modal() &&
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND,egui::Key::L));
 
         egui::Panel::left("sidebar")
             .default_size(248.0)
@@ -605,22 +700,19 @@ impl ChatUi {
                     .inner_margin(egui::Margin::symmetric(14, 16)),
             )
             .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(lang.text(TextKey::AppName))
-                        .size(24.0)
-                        .strong()
-                        .color(CHARCOAL_SLATE),
-                );
-                ui.label(
-                    egui::RichText::new(lang.text(TextKey::Tagline))
-                        .size(12.5)
-                        .color(DUSTY_UMBER),
-                );
-
-                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    avatar(ui, &self.my_nickname);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("Oort").size(21.0).strong());
+                        let name = self.my_nickname.trim();
+                        ui.label(egui::RichText::new(if name.is_empty() {lang.text(TextKey::Tagline)} else {name})
+                            .size(13.0).color(DUSTY_UMBER));
+                    });
+                });
+                ui.add_space(12.0);
                 if is_unlocked {
                     ui.horizontal(|ui| {
-                        let half = (ui.available_width() - 6.0) * 0.5;
+                        let half = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
                         let add_btn = egui::Button::new(
                             egui::RichText::new(lang.text(TextKey::AddPeerButton))
                                 .size(12.0)
@@ -638,6 +730,7 @@ impl ChatUi {
                         .corner_radius(egui::CornerRadius::same(8))
                         .min_size(egui::vec2(half, 28.0));
                         if ui.add(add_btn).clicked() {
+                            self.active_view = ActiveView::Chat;
                             self.show_add_peer = !self.show_add_peer;
                             if self.show_add_peer {
                                 self.show_my_invite = false;
@@ -661,6 +754,7 @@ impl ChatUi {
                         .corner_radius(egui::CornerRadius::same(8))
                         .min_size(egui::vec2(half, 28.0));
                         if ui.add(inv_btn).clicked() {
+                            self.active_view = ActiveView::Chat;
                             self.show_my_invite = !self.show_my_invite;
                             if self.show_my_invite {
                                 self.show_add_peer = false;
@@ -699,85 +793,43 @@ impl ChatUi {
                 );
                 ui.add_space(6.0);
 
-                if !is_unlocked || self.peers.is_empty() {
-                    if is_unlocked {
-                        ui.label(
-                            egui::RichText::new(lang.text(TextKey::EmptyPeersHint))
-                                .size(12.0)
-                                .color(DUSTY_UMBER),
-                        );
+                let search = ui.add(egui::TextEdit::singleline(&mut self.search)
+                    .hint_text(words(lang,"Find a friend","Buscar","搜索好友"))
+                    .margin(egui::Margin::symmetric(10,7)).desired_width(f32::INFINITY));
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND,egui::Key::F)) {
+                    search.request_focus();
+                }
+                let query = self.search.trim().to_lowercase();
+                ui.add_space(6.0);
+                let h = (ui.available_height()-168.0).max(48.0);
+                egui::ScrollArea::vertical().max_height(h).auto_shrink([false,false]).show(ui,|ui| {
+                    if self.peers.is_empty() {
+                        ui.label(lang.text(TextKey::EmptyPeersHint));
                     }
-                } else {
                     for idx in 0..self.peers.len() {
-                        let selected =
-                            self.active_view == ActiveView::Chat && self.selected_peer == Some(idx);
-                        let fill = if selected {
-                            living_color(
-                                MUTED_CLAY_OCHRE,
-                                CLAY_OCHRE_WARM,
-                                time_secs,
-                                idx as f32,
-                                intensity,
-                            )
-                        } else {
-                            CHALK_PEBBLE
-                        };
-                        let name_color = if selected { WARM_CREAM } else { CHARCOAL_SLATE };
-                        let sub_color = if selected { WARM_CREAM } else { DUSTY_UMBER };
-
-                        let card = egui::Frame::NONE
-                            .fill(fill)
-                            .corner_radius(egui::CornerRadius::same(12))
-                            .inner_margin(egui::Margin::symmetric(12, 9));
-
-                        let response = card
-                            .show(ui, |ui| {
+                        let peer = &self.peers[idx];
+                        if !peer.nickname.to_lowercase().contains(&query) { continue; }
+                        let selected = self.selected_peer == Some(idx) && self.active_view == ActiveView::Chat;
+                        let fill = if selected { MUTED_CLAY_OCHRE } else { CHALK_PEBBLE };
+                        let ink = if selected { WARM_CREAM } else { CHARCOAL_SLATE };
+                        let response = egui::Frame::NONE.fill(fill).corner_radius(14)
+                            .inner_margin(9).show(ui,|ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&self.peers[idx].nickname)
-                                            .size(14.5)
-                                            .strong()
-                                            .color(name_color),
-                                    );
-                                    if self.peers[idx].verified {
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let dot_color = if selected {
-                                                    WARM_CREAM
-                                                } else {
-                                                    DESATURATED_SAGE
-                                                };
-                                                ui.label(
-                                                    egui::RichText::new("●")
-                                                        .size(10.0)
-                                                        .color(dot_color),
-                                                );
-                                            },
-                                        );
-                                    }
+                                    avatar(ui,&peer.nickname);
+                                    ui.vertical(|ui| {
+                                        ui.label(egui::RichText::new(&peer.nickname).strong().size(15.0).color(ink));
+                                        let badge = if peer.verified {TextKey::VerifiedBadge} else {TextKey::UnverifiedBadge};
+                                        ui.label(egui::RichText::new(lang.text(badge)).size(11.5).color(ink));
+                                    });
                                 });
-                                ui.label(
-                                    egui::RichText::new(&self.peers[idx].destination_short)
-                                        .size(11.0)
-                                        .color(sub_color),
-                                );
-                            })
-                            .response
-                            .interact(egui::Sense::click());
-
-                        if response.clicked() {
-                            if self.selected_peer != Some(idx) {
-                                self.selected_peer = Some(idx);
-                                self.show_verification_code = false;
-                                self.messages_dirty = true;
-                            }
-                            self.active_view = ActiveView::Chat;
+                            }).response.interact(egui::Sense::click());
+                        if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            self.switch_chat(idx);
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                     }
-                }
+                });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     if is_unlocked {
@@ -1013,85 +1065,115 @@ impl ChatUi {
         }
     }
 
-    fn render_vault_setup_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        lang: Language,
-        bridge: &ScreenBridge,
-    ) {
+    fn welcome(&mut self, ui: &mut egui::Ui, lang: Language, setup: bool, motion: f32) -> bool {
         let mut submit = false;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(OCHRE_STONE)
-                    .inner_margin(egui::Margin::symmetric(28, 28)),
-            )
+            .frame(egui::Frame::NONE.fill(OCHRE_STONE).inner_margin(16))
             .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(48.0);
-                    egui::Frame::NONE
-                        .fill(CHALK_PEBBLE)
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(24, 22))
-                        .show(ui, |ui| {
-                            ui.set_max_width(400.0);
-                            ui.label(
-                                egui::RichText::new(lang.text(TextKey::VaultCreateTitle))
-                                    .size(20.0)
-                                    .strong()
-                                    .color(CHARCOAL_SLATE),
-                            );
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(lang.text(TextKey::PassphraseLabel))
-                                    .size(12.5)
-                                    .color(DUSTY_UMBER),
-                            );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.passphrase_input)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(lang.text(TextKey::ConfirmPassphraseLabel))
-                                    .size(12.5)
-                                    .color(DUSTY_UMBER),
-                            );
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.confirm_passphrase_input)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                submit = true;
-                            }
-                            ui.add_space(8.0);
-                            ui.checkbox(&mut self.enable_totp, lang.text(TextKey::EnableTotpLabel));
-                            if let Some(ref err) = self.status_error {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(err).size(12.0).color(MUTED_TERRACOTTA),
-                                );
-                            }
-                            ui.add_space(12.0);
-                            let btn = egui::Button::new(
-                                egui::RichText::new(lang.text(TextKey::CreateVaultButton))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(WARM_CREAM),
-                            )
-                            .fill(MUTED_CLAY_OCHRE)
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .min_size(egui::vec2(ui.available_width(), 34.0));
-                            if ui.add(btn).clicked() {
-                                submit = true;
-                            }
-                        });
+                let width = (ui.available_width() - 48.0).min(410.0);
+                let gap = ((ui.available_height() - if setup { 606.0 } else { 545.0 }) * 0.5).max(0.0);
+                egui::ScrollArea::vertical().auto_shrink([false,false]).show(ui, |ui| {
+                    ui.add_space(gap);
+                    ui.vertical_centered(|ui| {
+                        egui::Frame::NONE.fill(CHALK_PEBBLE).corner_radius(24).inner_margin(22)
+                            .show(ui, |ui| {
+                                ui.set_width(width);
+                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                                    river(ui, 104.0, motion);
+                                    ui.add_space(10.0);
+                                    ui.label(egui::RichText::new("Oort").color(MUTED_CLAY_OCHRE).strong().size(16.0));
+                                    let title = if setup { TextKey::VaultCreateTitle } else { TextKey::VaultUnlockTitle };
+                                    ui.label(egui::RichText::new(lang.text(title)).size(26.0).strong());
+                                    ui.label(egui::RichText::new(if setup {
+                                        words(lang, "Pick a name for your invites. A nickname is perfect.",
+                                            "Elige un apodo para tus invitaciones.", "给邀请选一个昵称。")
+                                    } else {
+                                        words(lang,"Your chats are right here on this device.",
+                                            "Tus chats están en este dispositivo.", "聊天记录就在这台设备上。")
+                                    }).color(DUSTY_UMBER));
+                                    ui.add_space(8.0);
+                                    ui.label(words(lang,"Display name · shown in invites","Nombre en las invitaciones","邀请中显示的昵称"));
+                                    ui.add(egui::TextEdit::singleline(&mut self.my_nickname)
+                                        .hint_text(words(lang,"Your nickname","Tu apodo","昵称"))
+                                        .char_limit(32).desired_width(f32::INFINITY));
+                                    ui.checkbox(&mut self.remember_name,words(lang,
+                                        "Remember in plain text on this device",
+                                        "Guardar sin cifrar en este dispositivo","在本机以明文记住昵称"));
+                                    ui.add_space(5.0);
+                                    ui.label(lang.text(TextKey::PassphraseLabel));
+                                    let pw = ui.add(egui::TextEdit::singleline(&mut self.passphrase_input)
+                                        .password(true).desired_width(f32::INFINITY));
+                                    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if setup {
+                                        ui.label(lang.text(TextKey::ConfirmPassphraseLabel));
+                                        let confirm = ui.add(egui::TextEdit::singleline(&mut self.confirm_passphrase_input)
+                                            .password(true).desired_width(f32::INFINITY));
+                                        if pw.lost_focus() && enter { confirm.request_focus(); }
+                                        submit = confirm.lost_focus() && enter;
+                                        ui.label(egui::RichText::new(words(lang,
+                                            "Keep this somewhere safe. Oort can’t reset it.",
+                                            "Guárdala bien. Oort no puede restablecerla.","请妥善保管，Oort 无法重置口令。")).color(DUSTY_UMBER));
+                                        ui.checkbox(&mut self.enable_totp,lang.text(TextKey::EnableTotpLabel));
+                                    } else {
+                                        ui.label(lang.text(TextKey::TotpCodeLabel));
+                                        let code = ui.add(egui::TextEdit::singleline(&mut self.totp_input)
+                                            .char_limit(6).desired_width(f32::INFINITY));
+                                        submit = (pw.lost_focus() || code.lost_focus()) && enter;
+                                    }
+                                    if let Some(err) = &self.status_error {
+                                        ui.colored_label(MUTED_TERRACOTTA,err.as_str());
+                                    }
+                                    ui.add_space(9.0);
+                                    let label = if setup { TextKey::CreateVaultButton } else { TextKey::UnlockVaultButton };
+                                    if ui.add(egui::Button::new(egui::RichText::new(lang.text(label))
+                                        .size(16.0).strong().color(WARM_CREAM))
+                                        .fill(MUTED_CLAY_OCHRE).corner_radius(20)
+                                        .min_size(egui::vec2(width,42.0))).clicked() { submit = true; }
+                                });
+                            });
+                    });
                 });
             });
+        if submit && setup && self.my_nickname.trim().is_empty() {
+            self.status_error = Some(words(lang,"Choose a nickname first.","Elige un apodo.","请先输入昵称。").to_owned());
+            return false;
+        }
+        submit
+    }
 
-        if submit {
+    fn remember_profile(&mut self, config: &mut Config) {
+        self.my_nickname = self.my_nickname.trim().to_owned();
+        let name = if self.remember_name { self.my_nickname.clone() } else { String::new() };
+        if config.ui.display_name != name {
+            config.ui.display_name = name;
+            if !Config::config_path().is_some_and(|path| config.save_to_path(&path).is_ok()) {
+                self.status_error = Some(words(config.language,"Couldn’t save your name preference.",
+                    "No se pudo guardar la preferencia.","未能保存昵称偏好。").to_owned());
+            }
+        }
+    }
+
+    fn switch_chat(&mut self, idx: usize) {
+        if self.selected_peer != Some(idx) {
+            if let Some(old) = self.selected_peer.and_then(|i| self.peers.get(i)) {
+                self.drafts.insert(old.id.clone(),std::mem::take(&mut self.draft));
+            }
+            self.draft = self.drafts.remove(&self.peers[idx].id).unwrap_or_default();
+            self.selected_peer = Some(idx);
+            self.messages.clear();
+            self.messages_dirty = true;
+            self.show_verification_code = false;
+            self.status_error = None;
+        }
+        self.active_view = ActiveView::Chat;
+        self.show_add_peer = false;
+        self.show_my_invite = false;
+        self.focus_chat = true;
+    }
+
+    fn render_vault_setup_view(&mut self, ui: &mut egui::Ui, lang: Language, bridge: &ScreenBridge, config: &mut Config, motion:f32) {
+        if self.welcome(ui,lang,true,motion) {
+
             if self.passphrase_input.is_empty() {
                 self.status_error = Some("Passphrase cannot be empty.".to_owned());
                 return;
@@ -1117,6 +1199,7 @@ impl ChatUi {
                     ..
                 }) => {
                     self.status_error = None;
+                    self.remember_profile(config);
                     if let Some(secret) = totp_setup_secret {
                         self.vault_state = VaultUiState::TotpBackup {
                             secret,
@@ -1138,88 +1221,9 @@ impl ChatUi {
         }
     }
 
-    fn render_vault_unlock_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        lang: Language,
-        bridge: &ScreenBridge,
-    ) {
-        let mut submit = false;
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(OCHRE_STONE)
-                    .inner_margin(egui::Margin::symmetric(28, 28)),
-            )
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(48.0);
-                    egui::Frame::NONE
-                        .fill(CHALK_PEBBLE)
-                        .corner_radius(egui::CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(24, 22))
-                        .show(ui, |ui| {
-                            ui.set_max_width(400.0);
-                            ui.label(
-                                egui::RichText::new(lang.text(TextKey::VaultUnlockTitle))
-                                    .size(20.0)
-                                    .strong()
-                                    .color(CHARCOAL_SLATE),
-                            );
-                            ui.add_space(12.0);
-                            ui.label(
-                                egui::RichText::new(lang.text(TextKey::PassphraseLabel))
-                                    .size(12.5)
-                                    .color(DUSTY_UMBER),
-                            );
-                            let pw_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.passphrase_input)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if pw_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                submit = true;
-                            }
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(lang.text(TextKey::TotpCodeLabel))
-                                    .size(12.5)
-                                    .color(DUSTY_UMBER),
-                            );
-                            let totp_resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.totp_input)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if totp_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                            {
-                                submit = true;
-                            }
-                            if let Some(ref err) = self.status_error {
-                                ui.add_space(8.0);
-                                ui.label(
-                                    egui::RichText::new(err).size(12.0).color(MUTED_TERRACOTTA),
-                                );
-                            }
-                            ui.add_space(12.0);
-                            let btn = egui::Button::new(
-                                egui::RichText::new(lang.text(TextKey::UnlockVaultButton))
-                                    .size(14.0)
-                                    .strong()
-                                    .color(WARM_CREAM),
-                            )
-                            .fill(MUTED_CLAY_OCHRE)
-                            .corner_radius(egui::CornerRadius::same(10))
-                            .min_size(egui::vec2(ui.available_width(), 34.0));
-                            if ui.add(btn).clicked() {
-                                submit = true;
-                            }
-                        });
-                });
-            });
+    fn render_vault_unlock_view(&mut self, ui: &mut egui::Ui, lang: Language, bridge: &ScreenBridge, config: &mut Config, motion:f32) {
+        if self.welcome(ui,lang,false,motion) {
 
-        if submit {
             let trimmed_totp = self.totp_input.trim().to_owned();
             let totp_code = if trimmed_totp.is_empty() {
                 None
@@ -1246,6 +1250,7 @@ impl ChatUi {
                     ..
                 }) => {
                     self.status_error = None;
+                    self.remember_profile(config);
                     self.vault_state = VaultUiState::Unlocked {
                         signing_public,
                         x25519_public,
@@ -1420,6 +1425,7 @@ impl ChatUi {
                         verified: false,
                         created_at: unix_now_secs() as i64,
                     };
+                    let saved_id = contact.id.clone();
                     match bridge.vault_request(VaultRequest::SaveContact(contact)) {
                         Ok(VaultResponse::Ok) => {
                             self.status_error = None;
@@ -1427,6 +1433,10 @@ impl ChatUi {
                             self.add_peer_nickname.clear();
                             self.show_add_peer = false;
                             self.refresh_contacts(bridge);
+                            self.search.clear();
+                            if let Some(idx) = self.peers.iter().position(|p| p.id == saved_id) {
+                                self.switch_chat(idx);
+                            }
                         }
                         Ok(VaultResponse::Error(err)) => self.status_error = Some(err),
                         Err(err) => self.status_error = Some(err.to_string()),
@@ -1465,17 +1475,17 @@ impl ChatUi {
                     );
                 }
                 ui.add_space(6.0);
-                ui.add(
+                if ui.add(
                     egui::TextEdit::singleline(&mut self.my_destination)
                         .hint_text(lang.text(TextKey::LocalDestinationPlaceholder))
                         .desired_width(f32::INFINITY),
-                );
+                ).changed() { self.generated_invite = None; }
                 ui.add_space(4.0);
-                ui.add(
+                if ui.add(
                     egui::TextEdit::singleline(&mut self.my_nickname)
                         .hint_text(lang.text(TextKey::NicknamePlaceholder))
                         .desired_width(f32::INFINITY),
-                );
+                ).changed() { self.generated_invite = None; }
                 ui.add_space(6.0);
                 let btn = egui::Button::new(
                     egui::RichText::new(lang.text(TextKey::GenerateInviteButton))
@@ -1488,13 +1498,13 @@ impl ChatUi {
                 if ui.add(btn).clicked() {
                     gen_clicked = true;
                 }
-                if let Some(ref mut uri) = self.generated_invite {
+                if let Some(uri) = &self.generated_invite {
                     ui.add_space(6.0);
-                    ui.add(
-                        egui::TextEdit::singleline(uri)
-                            .font(egui::TextStyle::Monospace)
-                            .desired_width(f32::INFINITY),
-                    );
+                    if ui.button(words(lang,"Copy invitation","Copiar enlace","复制邀请")).clicked() {
+                        ui.ctx().copy_text(uri.clone());
+                    }
+                    ui.add(egui::TextEdit::singleline(&mut uri.as_str())
+                        .font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
                 }
             });
 
@@ -1570,13 +1580,21 @@ impl ChatUi {
                         ui.label(egui::RichText::new(err).size(12.5).color(MUTED_TERRACOTTA));
                         ui.add_space(12.0);
                     }
-                    ui.centered_and_justified(|ui| {
-                        ui.label(
-                            egui::RichText::new(lang.text(TextKey::EmptyChatHint))
-                                .size(14.5)
-                                .color(DUSTY_UMBER),
-                        );
-                    });
+                    if !self.show_add_peer && !self.show_my_invite {
+                        let gap = ((ui.available_height()-300.0)*0.5).max(0.0);
+                        ui.add_space(gap);
+                        ui.vertical_centered(|ui| {
+                            let width = ui.available_width().min(468.0);
+                            ui.set_max_width(width);
+                            river(ui, (width*0.36).min(158.0), intensity);
+                            ui.add_space(15.0);
+                            ui.label(egui::RichText::new(words(lang,"Who’s on your mind?","¿En quién piensas?","想和谁聊天？")).size(24.0).strong());
+                            ui.label(lang.text(TextKey::EmptyChatHint));
+                            ui.add_space(9.0);
+                            if ui.button(lang.text(TextKey::MyInviteButton)).clicked() { self.show_my_invite = true; }
+                            if ui.link(lang.text(TextKey::AddPeerHeading)).clicked() { self.show_add_peer = true; }
+                        });
+                    }
                 });
             return;
         };
@@ -1596,6 +1614,7 @@ impl ChatUi {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    avatar(ui,&peer_name);
                     ui.vertical(|ui| {
                         ui.label(
                             egui::RichText::new(&peer_name)
@@ -1733,15 +1752,26 @@ impl ChatUi {
                 }
                 ui.horizontal(|ui| {
                     let input_width = (ui.available_width() - 96.0).max(120.0);
-                    let edit = egui::TextEdit::singleline(&mut self.draft)
-                        .hint_text(lang.text(TextKey::MessagePlaceholder))
-                        .desired_width(input_width)
-                        .margin(egui::Margin::symmetric(12, 8));
-                    let response = ui.add(edit);
-                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        should_send = true;
-                        response.request_focus();
+                    let id = ui.make_persistent_id(("draft", &self.peers[selected_idx].id));
+                    if self.focus_chat {
+                        ui.memory_mut(|m| m.request_focus(id));
+                        self.focus_chat = false;
                     }
+                    if ui.memory(|m| m.has_focus(id)) && !self.has_pending_tamper_modal() {
+                        should_send = ui.input_mut(|i| {
+                            !i.modifiers.shift && !i.modifiers.alt &&
+                                (i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter)
+                                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                        });
+                    }
+                    let response = egui::ScrollArea::vertical().max_height(112.0)
+                        .auto_shrink([false,true]).max_width(input_width)
+                        .show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut self.draft).id(id)
+                                .desired_rows(1).desired_width((input_width-30.0).max(70.0))
+                                .hint_text(lang.text(TextKey::MessagePlaceholder))
+                                .margin(egui::Margin::symmetric(12,9)))
+                        }).inner;
 
                     ui.add_space(8.0);
                     let bounce = self.send_spring.position * 4.0;
@@ -1757,10 +1787,17 @@ impl ChatUi {
                     .corner_radius(egui::CornerRadius::same(14))
                     .min_size(egui::vec2(78.0 + bounce, 34.0));
 
-                    if ui.add(send_btn).clicked() {
+                    let ready = !self.draft.trim().is_empty() && !self.has_pending_tamper_modal();
+                    if ui.add_enabled(ready,send_btn).clicked() {
                         should_send = true;
+                        response.request_focus();
                     }
+                    should_send &= ready;
                 });
+                ui.label(egui::RichText::new(words(lang,
+                    "Enter to send   ·   Shift + Enter for a new line",
+                    "Enter para enviar   ·   Mayús + Enter para otra línea",
+                    "回车发送   ·   Shift + 回车换行")).size(11.5).color(DUSTY_UMBER));
             });
 
         if should_send {
@@ -1776,8 +1813,16 @@ impl ChatUi {
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
+                    .id_salt(("history",&self.peers[selected_idx].id))
                     .stick_to_bottom(true)
                     .show(ui, |ui| {
+                        if self.messages.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(16.0);
+                                ui.label(egui::RichText::new(words(lang,
+                                    "A little hello goes a long way.","Un saludo es un buen comienzo.","先打个招呼吧。")).color(DUSTY_UMBER));
+                            });
+                        }
                         let max_bubble_w = (ui.available_width() * 0.68).clamp(200.0, 520.0);
                         for (idx, msg) in self.messages.iter().enumerate() {
                             let slide_px = (1.0 - msg.spring.position).max(0.0) * 18.0;
@@ -1821,11 +1866,14 @@ impl ChatUi {
                                     .show(ui, |ui| {
                                         ui.set_max_width(max_bubble_w);
                                         ui.vertical(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(&msg.body)
-                                                    .size(14.5)
-                                                    .color(body_color),
-                                            );
+                                            let label = egui::Label::new(egui::RichText::new(&msg.body)
+                                                .size(15.5).color(body_color)).selectable(true).wrap();
+                                            ui.add(label).context_menu(|ui| {
+                                                if ui.button(words(lang,"Copy message","Copiar mensaje","复制消息")).clicked() {
+                                                    ui.ctx().copy_text(msg.body.clone());
+                                                    ui.close();
+                                                }
+                                            });
                                             ui.add_space(4.0);
                                             let meta = if msg.outgoing {
                                                 format!(
@@ -2105,6 +2153,26 @@ fn delivery_label(lang: Language, status: DeliveryStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drafts_follow_the_friend_and_clear_on_lock() {
+        let mut chat = ChatUi::default();
+        for name in ["Fern","Poppy"] {
+            chat.peers.push(PeerItem {
+                id:name.into(),nickname:name.into(),destination:String::new(),destination_short:String::new(),
+                signing_public:[0;32],x25519_public:[0;32],route_override:None,verified:false,created_at:0,
+            });
+        }
+        chat.switch_chat(0);
+        chat.draft = "Hello\nFern".into();
+        chat.switch_chat(1);
+        assert!(chat.draft.is_empty());
+        chat.draft = "Poppy!".into();
+        chat.switch_chat(0);
+        assert_eq!(chat.draft,"Hello\nFern");
+        chat.clear_unlocked_state();
+        assert!(chat.draft.is_empty() && chat.drafts.is_empty());
+    }
 
     #[test]
     fn spring_freezes_immediately_at_zero_intensity() {
