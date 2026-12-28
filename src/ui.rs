@@ -278,6 +278,29 @@ fn join_invite_lines(input: &str) -> String {
     input.chars().filter(|c| !c.is_ascii_whitespace()).collect()
 }
 
+// Clipboard text may include a greeting, Markdown punctuation or soft wrapping.
+// Only a complete verified invitation can open a review. Never choose between two links.
+fn pasted_invitation(text: &str) -> Result<String,&'static str> {
+    if text.len() > INVITE_INPUT_LIMIT * 4 { return Err("Copy a shorter message with one invitation."); }
+    let mut starts = text.match_indices("oort://");
+    let (start,_) = starts.next().ok_or("Copy the message containing the Oort link first.")?;
+    if starts.next().is_some() { return Err("There are several invitations here. Copy just one."); }
+    let mut link = String::new();
+    let mut checks = 0;
+    for part in text[start..].split_whitespace() {
+        for c in part.chars().filter(|c| !matches!(*c,'\u{200b}'|'\u{feff}'|'\u{00ad}'|'\u{2060}')) {
+            link.push(c);
+            if link.len() > 4096 { return Err("This invitation is too long. Ask for an invitation file."); }
+        }
+        if link.len() < 170 { continue; }
+        let candidate = link.trim_end_matches(&['.',',',';',':','!','?',')',']','}','>','"','\'','’','”','*','\x60','。','，'][..]);
+        if crate::ipc::links::parse(candidate).is_ok() { return Ok(candidate.to_owned()); }
+        checks += 1;
+        if checks >= 48 { break; }
+    }
+    Err("This link looks incomplete or changed. Copy the whole message or ask for an .oort file.")
+}
+
 fn invitation_input(ui: &mut egui::Ui, lang: Language, value: &mut String) -> egui::Response {
     let response = egui::ScrollArea::vertical()
         .id_salt("friend_invitation_scroll")
@@ -628,7 +651,8 @@ impl ChatUi {
         bridge: &ScreenBridge,
     ) -> Option<TamperDecision> {
         #[cfg(target_os = "macos")]
-        if !self.has_pending_tamper_modal() && ui.memory(|m| m.focused().is_some()) {
+        if !self.has_pending_tamper_modal() && (ui.memory(|m| m.focused().is_some())
+            || matches!(self.vault_state,VaultUiState::Unlocked { .. })) {
             // Do not enter AppKit while holding an egui input lock.
             let mut events = ui.input(|i| i.events.clone());
             let mut supplied = false;
@@ -640,6 +664,17 @@ impl ChatUi {
             if supplied {
                 ui.input_mut(|i| i.events = events);
             }
+        }
+        // Respect ordinary paste in the composer. With no editor focused,
+        // a single signed link can be pasted straight into the window.
+        if matches!(self.vault_state,VaultUiState::Unlocked { .. }) && !self.has_pending_tamper_modal()
+            && self.can_open_link() && ui.memory(|m| m.focused().is_none())
+            && let Some((index,link)) = ui.input(|i| i.events.iter().enumerate().find_map(|(index,e)| {
+                if let egui::Event::Paste(text) = e { pasted_invitation(text).ok().map(|uri|(index,uri)) }
+                else { None }
+            })) {
+            ui.input_mut(|i| { i.events.remove(index); });
+            self.open_link(link);
         }
         let intensity = f32::from(config.ui.animation_intensity) / 100.0;
         let (time_secs, dt) = ui.input(|i| (i.time, i.stable_dt));
@@ -939,12 +974,12 @@ impl ChatUi {
                     if query.is_empty() {
                         ui.small(words(lang,"Your friends will appear here.","Aquí aparecerán tus amigos.","好友会显示在这里。"));
                     } else {
-                        let pasted = query.starts_with("oort://");
+                        let pasted = query.contains("oort://");
                         let label = if pasted { words(lang,"Review invitation","Revisar invitación","查看邀请") }
                             else { words(lang,"No match · Open invitation","Sin resultados · Abrir invitación","未找到好友 · 打开邀请") };
                         if ui.button(label).clicked() || enter {
                             if pasted {
-                                self.open_link(join_invite_lines(&self.search));
+                                self.open_link(pasted_invitation(&self.search).unwrap_or_else(|_| join_invite_lines(&self.search)));
                                 self.search.clear();
                             } else {
                                 self.active_view = ActiveView::Chat;
@@ -1062,7 +1097,7 @@ impl ChatUi {
                     avatar(ui, &self.my_nickname);
                     ui.vertical(|ui| {
                         ui.add(egui::Label::new(egui::RichText::new(&self.my_nickname).size(18.0).strong()).truncate());
-                        ui.small("Oort 0.3");
+                        ui.small("Oort 0.4");
                     });
                 });
                 ui.add_space(10.0);
@@ -1761,7 +1796,7 @@ impl ChatUi {
             });
     }
 
-    fn copy_invite(&mut self, ui: &mut egui::Ui, bridge: &ScreenBridge) -> Result<(),String> {
+    fn signed_link(&mut self, bridge: &ScreenBridge) -> Result<String,String> {
         self.refresh_local_destination(bridge);
         let destination = self.local_destination.clone()
             .filter(|a| a.ends_with(".b32.i2p"))
@@ -1775,7 +1810,26 @@ impl ChatUi {
             VaultResponse::Error(e) => return Err(e),
             _ => return Err("Couldn’t create your invite. Try again.".into()),
         };
-        let link = FriendInvite::from_uri(&uri).and_then(|v| v.compact_uri()).map_err(|e| e.to_string())?;
+        FriendInvite::from_uri(&uri).and_then(|v| v.compact_uri()).map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os="macos")]
+    fn save_invite(&mut self, bridge: &ScreenBridge) -> Result<(),String> {
+        use std::{io::Write, process::{Command,Stdio}};
+        let link = self.signed_link(bridge)?;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        if !exe.ends_with("Contents/MacOS/oort") { return Err("Open Oort.app to save an invitation.".into()); }
+        let mut dialog = Command::new(exe.with_file_name("links"))
+            .arg("--export-invitation").stdin(Stdio::piped()).stdout(Stdio::null())
+            .spawn().map_err(|e| e.to_string())?;
+        let write = dialog.stdin.take().ok_or("Couldn’t open the save dialog.")?
+            .write_all(link.as_bytes());
+        std::thread::spawn(move || { let _ = dialog.wait(); });
+        write.map_err(|e| e.to_string())
+    }
+
+    fn copy_invite(&mut self, ui: &mut egui::Ui, bridge: &ScreenBridge) -> Result<(),String> {
+        let link = self.signed_link(bridge)?;
         #[cfg(target_os="macos")]
         arboard::Clipboard::new().and_then(|mut c| c.set_text(link))
             .map_err(|_| "Couldn’t copy the link. Try again.")?;
@@ -1794,9 +1848,9 @@ impl ChatUi {
         self.copied_notice = None;
         #[cfg(target_os="macos")]
         if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            if text.trim_start().starts_with("oort://") && text.len() <= INVITE_INPUT_LIMIT {
-                self.open_link(join_invite_lines(&text));
-                return;
+            match pasted_invitation(&text) {
+                Ok(link) => { self.open_link(link); return; }
+                Err(reason) => self.status_error = Some(reason.to_owned()),
             }
         }
         self.show_add_peer = true;
@@ -1814,6 +1868,13 @@ impl ChatUi {
             if self.connected { self.link_notice = self.copy_invite(ui,bridge).err(); }
             else { self.open_connection_help(); }
         }
+        #[cfg(target_os="macos")]
+        if self.connected && ui.add_sized([width,32.0],egui::Button::new(
+            words(lang,"Save invite file","Guardar invitación","保存邀请文件")).fill(WEATHERED_SANDSTONE).corner_radius(12))
+            .on_hover_text("Send the .oort file privately. Your friend can double-click it.").clicked() {
+            self.copied_notice = None;
+            self.link_notice = self.save_invite(bridge).err();
+        }
         if ui.add_sized([width,32.0], egui::Button::new(words(lang,"Paste an invitation","Pegar invitación","粘贴邀请"))
             .fill(CHALK_PEBBLE).corner_radius(12)).clicked() {
             self.paste_invite();
@@ -1825,15 +1886,17 @@ impl ChatUi {
 
     fn render_add_peer_panel(&mut self, ui: &mut egui::Ui, lang: Language) {
         ui.heading(words(lang,"Open an invitation","Abrir invitación","打开邀请"));
-        ui.label(words(lang,"Paste your friend’s link here to see who invited you.",
+        ui.label(words(lang,"Paste the whole message here, or double-click an .oort file in Finder.",
             "Pega el enlace para ver quién te invitó.","粘贴链接，查看邀请人。"));
         let field = invitation_input(ui,lang,&mut self.add_peer_uri);
         if std::mem::take(&mut self.focus_invite) { field.request_focus(); }
         let ready = !self.add_peer_uri.trim().is_empty() && self.add_peer_uri.chars().count() <= INVITE_INPUT_LIMIT;
         let review = ui.add_enabled(ready,egui::Button::new(words(lang,"Review invitation","Revisar invitación","查看邀请")));
-        if ready && (review.clicked() || (field.changed() && self.add_peer_uri.trim_start().starts_with("oort://")
-            && crate::ipc::links::parse(&join_invite_lines(&self.add_peer_uri)).is_ok())) {
-            self.open_link(join_invite_lines(&self.add_peer_uri));
+        if ready && (review.clicked() || (field.changed() && self.add_peer_uri.contains("oort://"))) {
+            match pasted_invitation(&self.add_peer_uri) {
+                Ok(link) => { self.status_error = None; self.open_link(link); }
+                Err(reason) => self.status_error = Some(reason.to_owned()),
+            }
             ui.request_repaint();
         }
     }
@@ -2541,6 +2604,12 @@ mod tests {
         let old = invite.to_uri().unwrap();
         let short = invite.compact_uri().unwrap();
         assert_eq!((short.len(), old.len()), (228, 336));
+        let wrapped = format!("Hello! Here’s my invitation <{}\n\u{200b}{}>. See you!", &short[..121], &short[121..]);
+        assert_eq!(pasted_invitation(&wrapped).unwrap(),short);
+        assert_eq!(pasted_invitation(&format!("Join me ({old}).")).unwrap(),old);
+        assert!(pasted_invitation(&format!("{short} {old}")).is_err());
+        assert!(pasted_invitation(&short[..short.len()-1]).is_err());
+        assert!(pasted_invitation("a regular message").is_err());
         assert_eq!(FriendInvite::from_uri(&short).unwrap(), FriendInvite::from_uri(&old).unwrap());
         assert!(FriendInvite::from_uri(&short[..short.len()-1]).is_err());
         let mut changed = short.clone();

@@ -58,9 +58,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>org.oort.messenger</string>
             <key>CFBundleVersion</key>
-            <string>0.3.0</string>
+            <string>0.4.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.3.0</string>
+            <string>0.4.0</string>
             <key>CFBundleExecutable</key>
             <string>links</string>
             <key>CFBundleURLTypes</key>
@@ -68,6 +68,22 @@ jobs:
               <key>CFBundleURLName</key><string>org.oort.messenger.invitation</string>
               <key>CFBundleTypeRole</key><string>Viewer</string>
               <key>CFBundleURLSchemes</key><array><string>oort</string></array>
+            </dict></array>
+            <key>UTExportedTypeDeclarations</key>
+            <array><dict>
+              <key>UTTypeIdentifier</key><string>org.oort.messenger.invitation</string>
+              <key>UTTypeDescription</key><string>Oort Invitation</string>
+              <key>UTTypeConformsTo</key><array><string>public.data</string></array>
+              <key>UTTypeTagSpecification</key><dict>
+                <key>public.filename-extension</key><array><string>oort</string></array>
+              </dict>
+            </dict></array>
+            <key>CFBundleDocumentTypes</key>
+            <array><dict>
+              <key>CFBundleTypeName</key><string>Oort Invitation</string>
+              <key>CFBundleTypeRole</key><string>Viewer</string>
+              <key>LSHandlerRank</key><string>Owner</string>
+              <key>LSItemContentTypes</key><array><string>org.oort.messenger.invitation</string></array>
             </dict></array>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
@@ -87,8 +103,9 @@ jobs:
           info = plistlib.loads((root / "Info.plist").read_bytes())
           assert info["CFBundleExecutable"] == "links"
           assert "oort" in info["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+          assert info["CFBundleDocumentTypes"][0]["LSItemContentTypes"] == ["org.oort.messenger.invitation"]
           binary = (root / "MacOS/oort").read_bytes()
-          for label in ["Oort 0.3", "Set up invitations", "Queued offline", "No new requests", "Copy invite link", "Paste an invitation", "Confirm connection"]:
+          for label in ["Oort 0.4", "Save invite file", "Set up invitations", "Queued offline", "No new requests", "Copy invite link", "Paste an invitation", "Confirm connection"]:
               assert label.encode() in binary, label
           assert b"Copy for older Oort" not in binary
           PY
