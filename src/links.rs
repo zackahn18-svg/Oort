@@ -1,6 +1,6 @@
-//! One-link introductions. Only the vault sees the invitation pair.
+//! File-based introductions. Only the vault sees the invitation pair.
 //! Normal chat authorization is unchanged. A reply never creates a contact
-//! without a separate Screen decision from the person who issued the link.
+//! without a separate Screen decision from the person who issued the invitation.
 use super::*;
 use crate::bus::TransportEvent;
 use crate::transport::OpaquePacket;
@@ -123,7 +123,7 @@ impl VaultService {
             if c.id == id || c.signing_public == inv.signing_public || c.destination == inv.destination {
                 if c.signing_public != inv.signing_public || c.x25519_public != inv.x25519_public ||
                     c.destination != inv.destination || c.route_override != inv.route_override {
-                    return Err("This link conflicts with a saved friend. Check their identity first.".into());
+                    return Err("This invitation conflicts with a saved friend. Check their identity first.".into());
                 }
                 return Ok(true);
             }
@@ -353,7 +353,8 @@ mod tests {
         let VaultResponse::SignedInviteUri(link) = call(&mut a, Screen, VaultRequest::SignInvite {
             destination:"alice.b32.i2p".into(),nickname_hint:Some("Alice".into()),route_override:None
         }) else { panic!("sign") };
-        let uri = parse(&link).unwrap().compact_uri().unwrap();
+        let document = crate::invitation::encode(&link).unwrap();
+        let uri = crate::invitation::decode(&document).unwrap();
         let control = ControlMessage::OpenInvite(uri.clone());
         assert_eq!(ControlMessage::decode(&control.encode().unwrap()).unwrap(),control);
         assert!(a.load_decrypted_contacts().unwrap().is_empty());
@@ -404,7 +405,8 @@ mod tests {
         let VaultResponse::SignedInviteUri(link) = call(&mut a, Screen, VaultRequest::SignInvite {
             destination: "alice.b32.i2p".into(), nickname_hint: Some("Alice".into()), route_override: None
         }) else { panic!("sign") };
-        let uri = parse(&link).unwrap().compact_uri().unwrap();
+        let document = crate::invitation::encode(&link).unwrap();
+        let uri = crate::invitation::decode(&document).unwrap();
 
         for i in 0..MAX {
             let addr = format!("peer{i}.b32.i2p");

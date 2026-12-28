@@ -1,5 +1,16 @@
 import AppKit
 
+// Forward only bounded regular documents. Rust checks the format and signature.
+func invitationDocument(_ url: URL) -> Data? {
+    guard url.isFileURL, url.pathExtension.lowercased() == "oort",
+          let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+          info.isRegularFile == true, info.isSymbolicLink != true,
+          let file = try? FileHandle(forReadingFrom: url) else { return nil }
+    defer { try? file.close() }
+    guard let bytes = try? file.read(upToCount: 4097), !bytes.isEmpty, bytes.count <= 4096 else { return nil }
+    return bytes
+}
+
 // Launch Services owns this small accessory. The Rust Screen process owns
 // the visible window. Never put invitation contents on a command line.
 final class Links: NSObject, NSApplicationDelegate {
@@ -14,7 +25,7 @@ final class Links: NSObject, NSApplicationDelegate {
             return
         }
         worker.executableURL = url
-        worker.arguments = ["--desktop-links"]
+        worker.arguments = ["--desktop-files"]
         worker.standardInput = pipe
         worker.terminationHandler = { _ in
             DispatchQueue.main.async { NSApp.terminate(nil) }
@@ -40,13 +51,12 @@ final class Links: NSObject, NSApplicationDelegate {
 
     func application(_ application: NSApplication, open urls: [URL]) {
         for url in urls.prefix(4) {
-            let value = url.absoluteString
-            guard value.utf8.count <= 4096,
-                  value.hasPrefix("oort://i/") || value.hasPrefix("oort://invite/v1/") else { continue }
+            guard url.isFileURL, url.pathExtension.lowercased() == "oort" else { continue }
+            let value = invitationDocument(url) ?? Data([0])
             var frame = Data("OIPC".utf8)
-            var length = UInt32(value.utf8.count).bigEndian
+            var length = UInt32(value.count).bigEndian
             withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
-            frame.append(contentsOf: value.utf8)
+            frame.append(contentsOf: value)
             deliver(frame)
         }
     }
