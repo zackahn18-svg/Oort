@@ -1,4 +1,4 @@
-<img width="720" height="512" alt="1280px-Galaxy" src="https://github.com/user-attachments/assets/2ae9a0b3-a6a3-4aab-9616-001dfc28dfb3" />
+<img width="512" height="512" alt="1280px-Galaxy" src="https://github.com/user-attachments/assets/2ae9a0b3-a6a3-4aab-9616-001dfc28dfb3" />
 
 
 ## Overview
