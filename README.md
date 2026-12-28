@@ -1,9 +1,4 @@
-<div align="center">
-  <img src="logo.svg" alt="Oort Logo" width="140" />
-
-  <h1>Oort</h1>
-  <p><strong>Zero-trust, peer-to-peer encrypted messaging over decentralized overlay networks.</strong></p>
-</div>
+<img width="1280" height="1193" alt="1280px-Galaxy" src="https://github.com/user-attachments/assets/2ae9a0b3-a6a3-4aab-9616-001dfc28dfb3" />
 
 
 ## Overview
