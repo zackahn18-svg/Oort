@@ -5,6 +5,18 @@
 
 **Oort** is an independent, serverless messenger written in Rust and engineered for maximum metadata privacy, censorship resistance, and process isolation. Instead of relying on central servers, phone numbers, or clearnet infrastructure, Oort routes all traffic peer-to-peer over **I2P** or **Tor** via local SOCKS5 proxies.
 
+## AI Note
+
+### AI was used in the process of creating Oort, here is where it was used:
+*  The code
+*  Small architectural decisions
+*  Some graphic design
+  
+### Here is where it was not used
+*  Major Architectural decisions
+*  Philosophy
+*  Any or other large decisions
+ 
 ## Core Principles
 
 * **Zero Central Infrastructure.** No registration servers, central relays, or third-party push notification providers. Every peer connects directly over overlay tunnels.
