@@ -416,6 +416,7 @@ pub struct ChatUi {
     setup_copied: bool,
     show_requests: bool,
     requests: Vec<(String,String)>,
+    requests_full: bool,
     link_notice: Option<String>,
     link_review: Option<(String,bool)>,
     link_error: Option<String>,
@@ -458,7 +459,7 @@ impl Default for ChatUi {
     fn default() -> Self {
         Self {
             connected: false, sam_address: String::new(), connection_help: false, setup_copied: false, show_requests: false,
-            requests: Vec::new(), link_notice: None, link_review: None, link_error: None, link_poll: None, waiting_for: Vec::new(),
+            requests: Vec::new(), requests_full: false, link_notice: None, link_review: None, link_error: None, link_poll: None, waiting_for: Vec::new(),
             profile_active: false,
             remember_name: false,
             focus_chat: false,
@@ -670,10 +671,12 @@ impl ChatUi {
                 if self.link_review.is_none() && self.link_poll.is_none_or(|p| p.elapsed() >= Duration::from_secs(3)) {
                     self.link_poll = Some(Instant::now());
                     self.connected = false;
-                    if let Ok(VaultResponse::LinkStatus { connected, requests, waiting }) =
+                    self.requests_full = false;
+                    if let Ok(VaultResponse::LinkStatus { connected, requests, waiting, requests_full }) =
                         bridge.vault_request(VaultRequest::Links(LinkAction::Status)) {
                         self.connected = connected;
                         self.waiting_for = waiting;
+                        self.requests_full = requests_full;
                         self.requests = requests.into_iter().filter_map(|uri| {
                             let inv = crate::ipc::links::parse(&uri).ok()?;
                             let name = inv.nickname_hint.unwrap_or_else(|| short_destination(&inv.destination));
@@ -890,6 +893,7 @@ impl ChatUi {
         self.connection_help = false;
         self.show_requests = false;
         self.requests.clear();
+        self.requests_full = false;
         self.link_notice = None;
         self.copied_notice = None;
         for draft in self.drafts.values_mut() { zeroize_string(draft); }
@@ -1008,6 +1012,17 @@ impl ChatUi {
         }
         ui.add_space(8.0);
         ui.label(egui::RichText::new(format!("{}  {}",words(lang,"Requests","Solicitudes","好友请求"),self.requests.len())).strong());
+        if self.requests_full {
+            ui.colored_label(
+                egui::Color32::from_rgb(164, 66, 42),
+                words(
+                    lang,
+                    "Request inbox is full. Review existing requests to receive new ones.",
+                    "La bandeja de solicitudes está llena. Revisa las solicitudes existentes para recibir nuevas.",
+                    "请求收件箱已满。请先处理现有请求再接收新请求。",
+                ),
+            );
+        }
         egui::ScrollArea::vertical().id_salt("requests").max_height((ui.available_height()-166.0).max(50.0)).auto_shrink([false,true]).show(ui, |ui| {
             for (uri,name) in &self.requests {
                 let label = format!("{}   ·   {}",name,words(lang,"Review","Revisar","查看"));
@@ -2705,6 +2720,9 @@ mod tests {
         for item in ["Requests  1","Fern","Copy invite link","Awaiting delivery"] {
             assert!(online.contains(item),"{item} missing from {online}");
         }
+        chat.requests_full = true;
+        let full = render(&mut chat);
+        assert!(full.contains("Request inbox is full"),"{full}");
     }
 
     #[test]
@@ -2727,8 +2745,9 @@ mod tests {
         assert_eq!(chat.link_review,Some(("oort://i/ExampleCase".into(),false)));
         assert!(!chat.show_add_peer && chat.peers.is_empty());
         chat.requests.push(("test".into(),"Zac".into()));
+        chat.requests_full = true;
         chat.clear_unlocked_state();
-        assert!(chat.link_review.is_none() && chat.requests.is_empty());
+        assert!(chat.link_review.is_none() && chat.requests.is_empty() && !chat.requests_full);
     }
 
     #[test]

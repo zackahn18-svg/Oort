@@ -55,6 +55,8 @@ impl Action {
 struct Queue {
     inbox: Vec<Offer>,
     replies: Vec<Reply>,
+    #[serde(default)]
+    inbox_full: bool,
 }
 #[derive(Serialize, Deserialize)]
 struct Offer { uri: String, expires: u64, declined: bool }
@@ -93,6 +95,9 @@ impl VaultService {
         let mut queue = decoded?;
         queue.inbox.retain(|o| o.expires > now);
         queue.replies.retain(|o| o.expires > now);
+        if queue.inbox.iter().all(|o| o.declined) {
+            queue.inbox_full = false;
+        }
         Ok(queue)
     }
 
@@ -205,11 +210,15 @@ impl VaultService {
         let mut q = self.read_links(now)?;
         match action {
             Action::Session(_) => unreachable!(),
-            Action::Status => return Ok(VaultResponse::LinkStatus {
-                connected: self.last_live_session.is_some_and(|t| t.elapsed() < Duration::from_secs(9)),
-                requests: q.inbox.iter().filter(|o| !o.declined).take(12).map(|o| o.uri.clone()).collect(),
-                waiting: q.replies.iter().map(|r| r.recipient).collect(),
-            }),
+            Action::Status => {
+                let pending_count = q.inbox.iter().filter(|o| !o.declined).count();
+                return Ok(VaultResponse::LinkStatus {
+                    connected: self.last_live_session.is_some_and(|t| t.elapsed() < Duration::from_secs(9)),
+                    requests: q.inbox.iter().filter(|o| !o.declined).take(12).map(|o| o.uri.clone()).collect(),
+                    waiting: q.replies.iter().map(|r| r.recipient).collect(),
+                    requests_full: q.inbox_full || pending_count >= MAX,
+                });
+            },
             Action::Accept(uri, name) => {
                 let inv = parse(&uri)?;
                 self.known_friend(&inv)?;
@@ -231,13 +240,32 @@ impl VaultService {
                 } else {
                     q.inbox[index].declined = true;
                 }
+                q.inbox_full = false;
             }
             Action::Receive(origin, packet) => {
                 let (inv,expires) = self.verify_reply(&origin, &packet, now)?;
                 if self.known_friend(&inv)? { return Ok(VaultResponse::Ok); }
                 let uri = inv.compact_uri().map_err(error)?;
-                if q.inbox.len() < MAX && !q.inbox.iter().any(|o| o.uri == uri) {
+                if !q.inbox.iter().any(|o| o.uri == uri) {
+                    if q.inbox.len() >= MAX {
+                        if let Some((idx, _)) = q
+                            .inbox
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, o)| o.declined)
+                            .min_by_key(|(_, o)| o.expires)
+                        {
+                            q.inbox.remove(idx);
+                        } else {
+                            if !q.inbox_full {
+                                q.inbox_full = true;
+                                self.write_links(&q)?;
+                            }
+                            return Err("Request inbox is full; review existing requests first.".into());
+                        }
+                    }
                     q.inbox.push(Offer { uri, expires, declined:false });
+                    q.inbox_full = false;
                     self.write_links(&q)?;
                 }
                 // Only acknowledge a reply once a human has approved the contact.
@@ -350,7 +378,7 @@ mod tests {
         assert_eq!(q.inbox.len(),1);
         assert!(a.load_decrypted_contacts().unwrap().is_empty());
         assert_eq!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus {
-            connected: false, requests: vec![q.inbox[0].uri.clone()], waiting: vec![]
+            connected: false, requests: vec![q.inbox[0].uri.clone()], waiting: vec![], requests_full: false
         });
         assert!(matches!(call(&mut a,Screen,Links(Action::Session(true))),VaultResponse::Error(_)));
         assert_eq!(call(&mut a,Network,Links(Action::Session(true))),VaultResponse::Ok);
@@ -360,11 +388,65 @@ mod tests {
         assert!(matches!(call(&mut a,Network,approve.clone()),VaultResponse::Error(_)));
         assert_eq!(call(&mut a,Screen,approve),VaultResponse::Ok);
         assert_eq!(call(&mut a,Screen,Links(Action::Status)),VaultResponse::LinkStatus {
-            connected: false, requests: vec![], waiting: vec![]
+            connected: false, requests: vec![], waiting: vec![], requests_full: false
         });
         assert_eq!(a.load_decrypted_contacts().unwrap()[0].nickname,"Bob");
         assert_eq!(call(&mut a,Network,receive("bob.b32.i2p")),VaultResponse::Ok);
         assert_eq!(call(&mut b,Network,Links(Action::Delivered(*blake3::hash(&packet).as_bytes()))),VaultResponse::Ok);
         assert!(b.read_links(unix_now_secs()).unwrap().replies.is_empty());
+    }
+
+    #[test]
+    fn inbox_full_reclaims_declined_and_reports_full_pending_queue() {
+        use VaultCaller::{Network, Screen};
+        use VaultRequest::Links;
+        let mut a = account("alice.b32.i2p");
+        let VaultResponse::SignedInviteUri(link) = call(&mut a, Screen, VaultRequest::SignInvite {
+            destination: "alice.b32.i2p".into(), nickname_hint: Some("Alice".into()), route_override: None
+        }) else { panic!("sign") };
+        let uri = parse(&link).unwrap().compact_uri().unwrap();
+
+        for i in 0..MAX {
+            let addr = format!("peer{i}.b32.i2p");
+            let mut peer = account(&addr);
+            assert_eq!(call(&mut peer, Screen, Links(Action::Accept(uri.clone(), format!("Peer{i}")))), VaultResponse::Ok);
+            let VaultResponse::LinkPacket { packet, .. } = call(&mut peer, Network, Links(Action::Next))
+                else { panic!("no reply") };
+            assert_eq!(call(&mut a, Network, Links(Action::Receive(addr, packet))), VaultResponse::Error("Awaiting approval".into()));
+        }
+
+        let VaultResponse::LinkStatus { requests, requests_full, .. } = call(&mut a, Screen, Links(Action::Status))
+            else { panic!("status") };
+        assert!(requests_full);
+        assert_eq!(requests.len(), 12);
+
+        let mut extra = account("peerextra.b32.i2p");
+        assert_eq!(call(&mut extra, Screen, Links(Action::Accept(uri, "Extra".into()))), VaultResponse::Ok);
+        let VaultResponse::LinkPacket { packet: extra_packet, .. } = call(&mut extra, Network, Links(Action::Next))
+            else { panic!("no extra reply") };
+        let VaultResponse::Error(msg) = call(&mut a, Network, Links(Action::Receive("peerextra.b32.i2p".into(), extra_packet.clone())))
+            else { panic!("expected full error") };
+        assert!(msg.contains("inbox is full"), "{msg}");
+        let q = a.read_links(unix_now_secs()).unwrap();
+        assert_eq!(q.inbox.len(), MAX);
+        assert!(q.inbox_full);
+
+        let declined_uri = q.inbox[0].uri.clone();
+        assert_eq!(call(&mut a, Screen, Links(Action::Decide(declined_uri.clone(), false))), VaultResponse::Ok);
+        let VaultResponse::LinkStatus { requests_full, .. } = call(&mut a, Screen, Links(Action::Status))
+            else { panic!("status after decline") };
+        assert!(!requests_full);
+
+        assert_eq!(
+            call(&mut a, Network, Links(Action::Receive("peerextra.b32.i2p".into(), extra_packet))),
+            VaultResponse::Error("Awaiting approval".into())
+        );
+        let q = a.read_links(unix_now_secs()).unwrap();
+        assert_eq!(q.inbox.len(), MAX);
+        assert!(!q.inbox.iter().any(|o| o.uri == declined_uri));
+        assert!(q.inbox.iter().all(|o| !o.declined));
+        let VaultResponse::LinkStatus { requests_full, .. } = call(&mut a, Screen, Links(Action::Status))
+            else { panic!("status after reclaim") };
+        assert!(requests_full);
     }
 }

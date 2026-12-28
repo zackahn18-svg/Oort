@@ -8,7 +8,7 @@
 ## Core Principles
 
 * **Zero Central Infrastructure.** No registration servers, central relays, or third-party push notification providers. Every peer connects directly over overlay tunnels.
-* **Cryptographic Identity Only.** Identities are derived locally from `Ed25519` / `Ristretto255` keypairs—no phone numbers, email addresses, or SMS verification required.
+* **Cryptographic Identity Only.** Identities are derived locally from `Ristretto255` (with `BLAKE3` Schnorr signatures) and `X25519` keypairs—no phone numbers, email addresses, or SMS verification required.
 * **Independent Cryptographic Primitives.** Built on `BLAKE3`, `ChaCha20-Poly1305`, `Argon2id`, and `Ristretto255` / Schnorr signatures, avoiding NIST-standardized curves and SHA-2 constructions.
 * **Strict Process Isolation.** Separates the user interface, network transport, and cryptographic key vault across isolated boundaries to limit the blast radius of a compromise.
 * **Censorship & Surveillance Resistance.** Designed to operate behind strict firewalls and telecom blackouts by bypassing SMS onboarding and central DNS chokepoints.
@@ -23,7 +23,7 @@
 Ensure you have the Rust toolchain (`cargo` and `rustc`) and a local overlay router (`i2pd` or `tor`) installed.
 
 ```bash
-git clone https://github.com
+git clone https://github.com/zackahn18-svg/Oort.git
 cd Oort
 cargo build --release
 ```

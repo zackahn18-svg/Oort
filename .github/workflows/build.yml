@@ -93,13 +93,13 @@ jobs:
           assert b"Copy for older Oort" not in binary
           PY
           ln -s /Applications dist/dmgroot/Applications
-          hdiutil create -volname "Oort 0.3 Friends" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort-0.3-Friends.dmg
+          hdiutil create -volname "Oort" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort.dmg
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
         with:
-          name: macos-friends-0.3
-          path: dist/Oort-0.3-Friends.dmg
+          name: macos
+          path: dist/Oort.dmg
 
   fedora:
     name: Fedora (RPM)
