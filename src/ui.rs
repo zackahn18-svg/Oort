@@ -274,8 +274,77 @@ fn edit_menu(field: &egui::Response, lang: Language, secret: bool) {
 // room for pasted formatting beyond the 4 KiB issued by the local vault.
 const INVITE_INPUT_LIMIT: usize = 16_384;
 
+fn is_invisible_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{2060}' | '\u{FEFF}' | '\u{00AD}'
+    )
+}
+
 fn join_invite_lines(input: &str) -> String {
-    input.chars().filter(|c| !c.is_ascii_whitespace()).collect()
+    input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !is_invisible_format_char(*c))
+        .collect()
+}
+
+/// Extracts an `oort://i/...` or `oort://invite/v1/...` invitation link from pasted text,
+/// tolerating invisible Unicode characters, line wraps, auto-capitalized scheme prefixes,
+/// surrounding message prose, angle/quote wrappers, and trailing sentence punctuation.
+/// Never lowercases the payload itself (base64url is case-sensitive).
+fn extract_invite_uri(input: &str) -> Option<String> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| !is_invisible_format_char(*c))
+        .collect();
+    let bytes = cleaned.as_bytes();
+    let start = bytes
+        .windows(7)
+        .position(|w| w.eq_ignore_ascii_case(b"oort://"))?;
+    let before = &cleaned[..start];
+    let after = &cleaned[start..];
+    let after_bytes = after.as_bytes();
+    let (prefix_len, canonical_prefix) = if after_bytes.len() >= 9
+        && after_bytes[..9].eq_ignore_ascii_case(b"oort://i/")
+    {
+        (9, "oort://i/")
+    } else if after_bytes.len() >= 17
+        && after_bytes[..17].eq_ignore_ascii_case(b"oort://invite/v1/")
+    {
+        (17, "oort://invite/v1/")
+    } else {
+        return None;
+    };
+    let rest = &after[prefix_len..];
+    let only_wrapper_before = before
+        .chars()
+        .all(|c| c.is_whitespace() || matches!(c, '<' | '(' | '[' | '"' | '\'' | '“' | '‘'));
+    let raw_payload: String = if only_wrapper_before {
+        let trimmed = rest.trim_end_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '>' | ')' | ']' | '"' | '\'' | '”' | '’' | '.' | ',' | ';' | '!'
+                )
+        });
+        trimmed.chars().filter(|c| !c.is_whitespace()).collect()
+    } else {
+        rest.chars()
+            .take_while(|c| {
+                !c.is_whitespace()
+                    && !matches!(
+                        c,
+                        '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\'' | '”' | '’' | ',' | ';' | '!'
+                    )
+            })
+            .collect::<String>()
+            .trim_end_matches('.')
+            .to_owned()
+    };
+    if raw_payload.is_empty() {
+        return None;
+    }
+    Some(format!("{canonical_prefix}{raw_payload}"))
 }
 
 fn invitation_input(ui: &mut egui::Ui, lang: Language, value: &mut String) -> egui::Response {
@@ -536,6 +605,9 @@ impl ChatUi {
                                 } else {
                                     ui.heading("This invitation didn’t open");
                                     ui.label("Ask your friend for a fresh link and try again.");
+                                    if let Err(reason) = &parsed {
+                                        ui.small(reason.as_str());
+                                    }
                                 }
                                 if let Some(err) = &self.link_error { ui.label(err.as_str()); }
                                 if ui.button(if parsed.is_ok() { "Decline" } else { "Close" }).clicked() { decision = Some(false); }
@@ -939,12 +1011,13 @@ impl ChatUi {
                     if query.is_empty() {
                         ui.small(words(lang,"Your friends will appear here.","Aquí aparecerán tus amigos.","好友会显示在这里。"));
                     } else {
-                        let pasted = query.starts_with("oort://");
+                        let extracted = extract_invite_uri(&self.search);
+                        let pasted = extracted.is_some();
                         let label = if pasted { words(lang,"Review invitation","Revisar invitación","查看邀请") }
                             else { words(lang,"No match · Open invitation","Sin resultados · Abrir invitación","未找到好友 · 打开邀请") };
                         if ui.button(label).clicked() || enter {
-                            if pasted {
-                                self.open_link(join_invite_lines(&self.search));
+                            if let Some(uri) = extracted {
+                                self.open_link(uri);
                                 self.search.clear();
                             } else {
                                 self.active_view = ActiveView::Chat;
@@ -1794,8 +1867,10 @@ impl ChatUi {
         self.copied_notice = None;
         #[cfg(target_os="macos")]
         if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-            if text.trim_start().starts_with("oort://") && text.len() <= INVITE_INPUT_LIMIT {
-                self.open_link(join_invite_lines(&text));
+            if text.len() <= INVITE_INPUT_LIMIT
+                && let Some(uri) = extract_invite_uri(&text)
+            {
+                self.open_link(uri);
                 return;
             }
         }
@@ -1831,9 +1906,11 @@ impl ChatUi {
         if std::mem::take(&mut self.focus_invite) { field.request_focus(); }
         let ready = !self.add_peer_uri.trim().is_empty() && self.add_peer_uri.chars().count() <= INVITE_INPUT_LIMIT;
         let review = ui.add_enabled(ready,egui::Button::new(words(lang,"Review invitation","Revisar invitación","查看邀请")));
-        if ready && (review.clicked() || (field.changed() && self.add_peer_uri.trim_start().starts_with("oort://")
-            && crate::ipc::links::parse(&join_invite_lines(&self.add_peer_uri)).is_ok())) {
-            self.open_link(join_invite_lines(&self.add_peer_uri));
+        let extracted = ready.then(|| extract_invite_uri(&self.add_peer_uri)).flatten();
+        if ready && (review.clicked() || (field.changed()
+            && extracted.as_deref().is_some_and(|uri| crate::ipc::links::parse(uri).is_ok()))) {
+            let uri = extracted.unwrap_or_else(|| join_invite_lines(&self.add_peer_uri));
+            self.open_link(uri);
             ui.request_repaint();
         }
     }
@@ -2589,6 +2666,33 @@ mod tests {
         let long = "a".repeat(INVITE_INPUT_LIMIT);
         assert_eq!(paste(&long), long);
         assert!(paste(&"x".repeat(INVITE_INPUT_LIMIT + 50)).len() > INVITE_INPUT_LIMIT);
+    }
+
+    #[test]
+    fn extract_invite_uri_handles_messaging_app_wrapping_and_invisible_chars() {
+        let short = "oort://i/AbC_dEf-123";
+        assert_eq!(
+            extract_invite_uri("Hey add me on Oort: oort://i/AbC_dEf-123!").as_deref(),
+            Some(short)
+        );
+        assert_eq!(
+            extract_invite_uri("\u{FEFF}\u{200B}<Oort://I/AbC_\u{00A0}dEf-123>.\n").as_deref(),
+            Some(short)
+        );
+        assert_eq!(
+            extract_invite_uri("Add me (oort://i/AbC_dEf-123) thanks").as_deref(),
+            Some(short)
+        );
+        assert_eq!(
+            extract_invite_uri("Legacy: OORT://INVITE/V1/peer.b32.i2p/aa/bb/cc?nick=Ada.").as_deref(),
+            Some("oort://invite/v1/peer.b32.i2p/aa/bb/cc?nick=Ada")
+        );
+        assert_eq!(
+            join_invite_lines("oort://i/AbC\u{200B}\u{00A0}\r\ndEf\u{2060}"),
+            "oort://i/AbCdEf"
+        );
+        assert_eq!(extract_invite_uri("https://example.com/not-oort"), None);
+        assert_eq!(extract_invite_uri("oort://i/"), None);
     }
 
     #[test]
