@@ -18,13 +18,13 @@ jobs:
   desktop-tests:
     name: Desktop editing and messaging
     runs-on: macos-latest
-    timeout-minutes: 8
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - name: Check UI, intro and direct message persistence
         run: |
-          cargo test --bin oort -- ui::tests:: ipc::links::tests:: intro::tests:: send_direct_message_persists named_profiles_create create_vault_refuses
+          cargo test --bin oort -- ui::tests:: invitation::tests:: ipc::links::tests:: intro::tests:: send_direct_message_persists named_profiles_create create_vault_refuses
       - name: Check delivery acknowledgments with a local test router
         timeout-minutes: 2
         run: cargo test --bin oort -- samv3_session_outbound_explicit_ack_and_bus4_routing
@@ -58,17 +58,12 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>org.oort.messenger</string>
             <key>CFBundleVersion</key>
-            <string>0.4.0</string>
+            <string>0.5.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.4.0</string>
+            <string>0.5.0</string>
             <key>CFBundleExecutable</key>
             <string>links</string>
-            <key>CFBundleURLTypes</key>
-            <array><dict>
-              <key>CFBundleURLName</key><string>org.oort.messenger.invitation</string>
-              <key>CFBundleTypeRole</key><string>Viewer</string>
-              <key>CFBundleURLSchemes</key><array><string>oort</string></array>
-            </dict></array>
+
             <key>UTExportedTypeDeclarations</key>
             <array><dict>
               <key>UTTypeIdentifier</key><string>org.oort.messenger.invitation</string>
@@ -102,12 +97,12 @@ jobs:
           root = pathlib.Path("dist/dmgroot/Oort.app/Contents")
           info = plistlib.loads((root / "Info.plist").read_bytes())
           assert info["CFBundleExecutable"] == "links"
-          assert "oort" in info["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+          assert "CFBundleURLTypes" not in info
           assert info["CFBundleDocumentTypes"][0]["LSItemContentTypes"] == ["org.oort.messenger.invitation"]
           binary = (root / "MacOS/oort").read_bytes()
-          for label in ["Oort 0.4", "Save invite file", "Set up invitations", "Queued offline", "No new requests", "Copy invite link", "Paste an invitation", "Confirm connection"]:
+          for label in ["Oort 0.5", "Save invite file", "Set up invitations", "Queued offline", "No new requests", "Open invite file", "Confirm connection"]:
               assert label.encode() in binary, label
-          assert b"Copy for older Oort" not in binary
+          assert b"Copy invite link" not in binary and b"Paste an invitation" not in binary
           PY
           ln -s /Applications dist/dmgroot/Applications
           hdiutil create -volname "Oort" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort.dmg
@@ -150,6 +145,7 @@ jobs:
           cargo install cargo-generate-rpm --locked
           cargo build --release
           cargo generate-rpm
+          rpm -qpl target/generate-rpm/*.rpm | grep -F /usr/share/mime/packages/oort.xml
 
       - name: Upload Fedora artifact
         uses: actions/upload-artifact@v7
@@ -182,6 +178,7 @@ jobs:
         run: |
           cargo install cargo-deb --locked
           cargo deb
+          dpkg-deb -c target/debian/*.deb | grep -F usr/share/applications/oort.desktop
 
       - name: Upload Debian artifact
         uses: actions/upload-artifact@v7
@@ -206,11 +203,17 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target\release\oort.exe dist\oort.exe
 
+      - name: Build per-user Windows installer with .oort association
+        shell: pwsh
+        run: |
+          iscc desktop/oort.iss
+          if (!(Test-Path dist/Oort-Setup.exe)) { throw 'Missing Oort installer' }
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v7
         with:
           name: windows
-          path: dist/oort.exe
+          path: dist/*.exe
 
   checksums:
     name: BLAKE3 Checksums

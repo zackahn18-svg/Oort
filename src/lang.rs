@@ -111,7 +111,7 @@ pub enum TextKey {
     TotpBackupConfirmButton,
     AddPeerButton,
     AddPeerHeading,
-    InviteUriPlaceholder,
+    InviteFilePlaceholder,
     NicknamePlaceholder,
     AddPeerConfirmButton,
     MyInviteButton,
@@ -412,13 +412,13 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::AddPeerButton) => "Añadir par",
         (Language::Zh, TextKey::AddPeerButton) => "添加联系人",
 
-        (Language::En, TextKey::AddPeerHeading) => "Paste a friend’s invitation",
+        (Language::En, TextKey::AddPeerHeading) => "Open an invitation file",
         (Language::Es, TextKey::AddPeerHeading) => "Añadir par desde invitación",
-        (Language::Zh, TextKey::AddPeerHeading) => "通过邀请链接添加联系人",
+        (Language::Zh, TextKey::AddPeerHeading) => "通过邀请文件添加联系人",
 
-        (Language::En, TextKey::InviteUriPlaceholder) => "oort://invite/v1/...",
-        (Language::Es, TextKey::InviteUriPlaceholder) => "oort://invite/v1/...",
-        (Language::Zh, TextKey::InviteUriPlaceholder) => "oort://invite/v1/...",
+        (Language::En, TextKey::InviteFilePlaceholder) => "Oort Invitation.oort",
+        (Language::Es, TextKey::InviteFilePlaceholder) => "Oort Invitation.oort",
+        (Language::Zh, TextKey::InviteFilePlaceholder) => "Oort Invitation.oort",
 
         (Language::En, TextKey::NicknamePlaceholder) => "Nickname (optional)",
         (Language::Es, TextKey::NicknamePlaceholder) => "Apodo (opcional)",
@@ -434,13 +434,13 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
 
         (Language::En, TextKey::MyInviteHeading) => "Your invitation • Share only with friends",
         (Language::Es, TextKey::MyInviteHeading) => "Crear invitación firmada",
-        (Language::Zh, TextKey::MyInviteHeading) => "生成签名邀请链接",
+        (Language::Zh, TextKey::MyInviteHeading) => "生成签名邀请文件",
 
         (Language::En, TextKey::LocalDestinationPlaceholder) => "youraddress.b32.i2p",
         (Language::Es, TextKey::LocalDestinationPlaceholder) => "tudireccion.b32.i2p",
         (Language::Zh, TextKey::LocalDestinationPlaceholder) => "youraddress.b32.i2p",
 
-        (Language::En, TextKey::GenerateInviteButton) => "Create link",
+        (Language::En, TextKey::GenerateInviteButton) => "Save invite file",
         (Language::Es, TextKey::GenerateInviteButton) => "Generar invitación",
         (Language::Zh, TextKey::GenerateInviteButton) => "生成邀请",
 
@@ -460,12 +460,12 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
             "Your friends will appear here."
         }
         (Language::Es, TextKey::EmptyPeersHint) => {
-            "Aún no hay pares. Usa Añadir par para pegar una invitación."
+            "Abre un archivo .oort para añadir a un amigo."
         }
-        (Language::Zh, TextKey::EmptyPeersHint) => "暂无联系人。点击“添加联系人”粘贴邀请链接。",
+        (Language::Zh, TextKey::EmptyPeersHint) => "暂无联系人。打开 .oort 邀请文件。",
 
         (Language::En, TextKey::EmptyChatHint) => {
-            "Share your link or paste a friend’s to start chatting."
+            "Share or open an .oort file to start chatting."
         }
         (Language::Es, TextKey::EmptyChatHint) => {
             "Selecciona o añade un par para iniciar un chat privado."
@@ -552,7 +552,7 @@ mod tests {
             TextKey::TotpBackupConfirmButton,
             TextKey::AddPeerButton,
             TextKey::AddPeerHeading,
-            TextKey::InviteUriPlaceholder,
+            TextKey::InviteFilePlaceholder,
             TextKey::NicknamePlaceholder,
             TextKey::AddPeerConfirmButton,
             TextKey::MyInviteButton,

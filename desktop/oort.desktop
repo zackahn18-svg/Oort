@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Oort
+Comment=Private messaging
+Exec=/usr/bin/oort %f
+Terminal=false
+Categories=Network;InstantMessaging;
+MimeType=application/x-oort-invitation;

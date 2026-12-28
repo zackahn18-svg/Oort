@@ -1,12 +1,13 @@
 [package]
 name = "oort"
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "Private peer-to-peer messenger. Privacy is natural."
 repository = "https://github.com/zackahn18-svg/Oort"
 
 [dependencies]
+rfd = "0.15"
 argon2 = "0.5"
 blake3 = "1"
 bytemuck = { version = "1", features = ["derive"] }
@@ -49,6 +50,8 @@ panic = "abort"
 
 [package.metadata.generate-rpm]
 assets = [
+    { source = "desktop/oort.desktop", dest = "/usr/share/applications/oort.desktop", mode = "0644" },
+    { source = "desktop/oort.xml", dest = "/usr/share/mime/packages/oort.xml", mode = "0644" },
     { source = "target/release/oort", dest = "/usr/bin/oort", mode = "0755" },
     { source = "LICENSE", dest = "/usr/share/licenses/oort/LICENSE", mode = "0644" },
 ]
@@ -60,5 +63,7 @@ license-file = ["LICENSE", "0"]
 section = "net"
 priority = "optional"
 assets = [
+    ["desktop/oort.desktop", "usr/share/applications/oort.desktop", "644"],
+    ["desktop/oort.xml", "usr/share/mime/packages/oort.xml", "644"],
     ["target/release/oort", "usr/bin/oort", "755"],
 ]

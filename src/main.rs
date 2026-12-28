@@ -7,6 +7,7 @@ mod engine;
 mod fastops;
 mod guard;
 mod intro;
+mod invitation;
 mod ipc;
 mod lang;
 mod qubes;
@@ -146,7 +147,7 @@ fn verify_release_cli(file_path: &str, sig_path: &str, pubkey_arg: &str) -> Resu
 }
 
 fn main() -> eframe::Result {
-    let role_args = match ipc::parse_role_args(std::env::args()) {
+    let role_args = match ipc::parse_role_args(std::env::args_os().map(|v| v.to_string_lossy().into_owned())) {
         Ok(args) => args,
         Err(err) => {
             eprintln!("oort: {err}");

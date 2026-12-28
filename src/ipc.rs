@@ -3277,13 +3277,21 @@ pub fn run_launcher() -> io::Result<()> {
     let mut last_audit = Instant::now();
 
     let (invite_tx, mut invite_rx) = mpsc::channel::<String>(4);
-    if env::args().any(|arg| arg == "--desktop-links") {
+    // Shell associations provide one path. Only signed documents reach review.
+    let mut args = env::args_os().skip(1);
+    let first = args.next();
+    let path = if first.as_deref() == Some(std::ffi::OsStr::new("--open-invite")) {
+        args.next().map(PathBuf::from)
+    } else { first.map(PathBuf::from) };
+    if let Some(path) = path.filter(|p| crate::invitation::extension_ok(p)) {
+        // An invalid file gets the existing invalid-invitation screen.
+        let _ = invite_tx.try_send(crate::invitation::read(&path).unwrap_or_default());
+    }
+    if env::args_os().any(|arg| arg == "--desktop-files") {
         thread::Builder::new().name("oortlinks".into()).spawn(move || {
             let mut input = io::stdin().lock();
             while let Ok(Some(bytes)) = read_frame(&mut input) {
-                if bytes.len() <= 4096 && let Ok(uri) = String::from_utf8(bytes) {
-                    let _ = invite_tx.try_send(uri);
-                }
+                let _ = invite_tx.try_send(crate::invitation::decode(&bytes).unwrap_or_default());
             }
         })?;
     }
