@@ -77,6 +77,14 @@ impl eframe::App for OortApp {
             }
         }
 
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(450));
+        if !self.chat_ui.has_pending_tamper_modal() && self.chat_ui.can_open_link()
+            && let Some(uri) = self.bridge.next_invite() {
+            self.intro.skip_and_free(frame.wgpu_render_state());
+            self.chat_ui.open_link(uri);
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
         if !self.chat_ui.has_pending_tamper_modal()
             && self.intro.show(
                 ui,

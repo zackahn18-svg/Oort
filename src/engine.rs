@@ -17,6 +17,7 @@ pub const MAT_THATCH: f32 = 3.0;
 pub const MAT_CANOPY: f32 = 4.0;
 pub const MAT_EMISSIVE_WINDOW: f32 = 5.0;
 pub const MAT_EMISSIVE_FLAME: f32 = 6.0;
+pub const MAT_FIREFLY: f32 = 7.0;
 
 /// GPU vertex format for static displaced PBR world geometry (`48` bytes).
 #[repr(C)]
@@ -185,7 +186,7 @@ impl SceneUniforms {
         let refl_view_proj = proj * refl_view;
 
         // Directional moonlight shadow frustum framing the river bend, mangroves, and stilt house.
-        let moon_dir = Vec3::new(-0.42, 0.38, -0.82).normalize();
+        let moon_dir = Vec3::new(-0.19, 0.29, -0.94).normalize();
         let shadow_center = Vec3::new(1.5, 1.5, -11.5);
         let shadow_eye = shadow_center + moon_dir * 32.0;
         let light_view = mat4_look_at_rh(shadow_eye, shadow_center, Vec3::Y);
@@ -202,7 +203,7 @@ impl SceneUniforms {
             cam_forward: [forward.x, forward.y, forward.z, intensity],
             params: [dissolve, progress, 0.0, 0.0],
             lights,
-            fog_params: [0.026, 0.56, 0.44, 1.08],
+            fog_params: [0.021, 0.56, 0.34, 1.18],
         }
     }
 }
@@ -416,7 +417,7 @@ fn apply_volumetric_fog(
     let step_len = max_dist / 8.0;
     let jitter = hash21(world_pos.xz * 3.1 + world_pos.y * 5.7) * 0.85;
 
-    let moon_dir = normalize(vec3<f32>(-0.42, 0.38, -0.82));
+    let moon_dir = normalize(vec3<f32>(-0.19, 0.29, -0.94));
     let moon_phase = 0.45 + 0.55 * pow(max(dot(ray_dir, moon_dir), 0.0), 4.0);
     let torch_col = vec3<f32>(1.0, 0.56, 0.19);
     let house_col = vec3<f32>(1.0, 0.78, 0.42);
@@ -584,9 +585,9 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     );
 
     let elev = clamp(ray.y, -0.3, 1.0);
-    let zenith = vec3<f32>(0.008, 0.015, 0.038);
-    let mid_sky = vec3<f32>(0.022, 0.042, 0.088);
-    let horizon = vec3<f32>(0.048, 0.075, 0.112);
+    let zenith = vec3<f32>(0.018, 0.033, 0.086);
+    let mid_sky = vec3<f32>(0.054, 0.126, 0.21);
+    let horizon = vec3<f32>(0.65, 0.29, 0.19);
 
     var sky = mix(horizon, mid_sky, smoothstep(-0.02, 0.28, elev));
     sky = mix(sky, zenith, smoothstep(0.22, 0.86, elev));
@@ -601,7 +602,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let cloud_uv = ray.xz / max(ray.y + 0.20, 0.18);
     let cloud = smoothstep(0.45, 0.85, fbm2(cloud_uv * 0.85 + vec2<f32>(time_secs * 0.018 * intensity, 0.4)))
         * smoothstep(0.02, 0.22, elev);
-    sky = mix(sky, vec3<f32>(0.052, 0.074, 0.112), cloud * 0.34);
+    sky = mix(sky, vec3<f32>(0.52, 0.26, 0.26), cloud * 0.34);
 
     // Three layered crisp starfields with HDR sparkles.
     let star_mask = smoothstep(-0.02, 0.14, elev) * (1.0 - cloud * 0.58);
@@ -611,7 +612,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     sky = sky + stars * star_mask;
 
     // Moon disc & glowing halo casting directional moonlight.
-    let moon_dir = normalize(vec3<f32>(-0.42, 0.38, -0.82));
+    let moon_dir = normalize(vec3<f32>(-0.19, 0.29, -0.94));
     let moon_dot = max(dot(ray, moon_dir), 0.0);
     let moon_disc = smoothstep(0.9990, 0.9995, moon_dot);
     let moon_halo = pow(moon_dot, 42.0) * 0.28 + pow(moon_dot, 6.0) * 0.08;
@@ -663,6 +664,10 @@ fn vs_world(in: WorldIn) -> WorldOut {
         let sway = sin(t * 1.4 + p.z * 0.5 + p.y * 0.3) * 0.09;
         let lump = (fbm3(p * 2.2) - 0.5) * 0.14;
         p = p + n * lump + vec3<f32>(sway, sway * 0.25, sway * 0.5);
+    } else if (in.material > 6.5) {
+        let phase = in.color.b * 31.0;
+        p = p + vec3<f32>(0.26 * sin(phase + t * 1.35),
+            0.16 * cos(phase * 1.8 + t * 1.65), 0.21 * sin(t + phase * 2.5));
     } else if (in.material > 5.5) {
         // Turbulent flickering torch flame displacement.
         let phase = p.x * 4.3 + p.z * 3.7;
@@ -691,7 +696,7 @@ fn fs_world(in: WorldOut) -> @location(0) vec4<f32> {
     let cam_pos = u.cam_pos_time.xyz;
     let t = u.cam_pos_time.w * u.cam_forward.w;
     let view_dir = normalize(cam_pos - in.world_pos);
-    let moon_dir = normalize(vec3<f32>(-0.42, 0.38, -0.82));
+    let moon_dir = normalize(vec3<f32>(-0.19, 0.29, -0.94));
     let torch_color = vec3<f32>(1.0, 0.55, 0.18);
     let house_color = vec3<f32>(1.0, 0.78, 0.42);
 
@@ -701,6 +706,11 @@ fn fs_world(in: WorldOut) -> @location(0) vec4<f32> {
         let grain = 0.88 + 0.18 * fbm2(in.uv * 8.0);
         let emissive = in.color * (4.1 * pulse * grain);
         return vec4<f32>(apply_volumetric_fog(emissive, in.world_pos, u, shadow_tex, shadow_samp), 1.0);
+    }
+
+    if (in.material > 6.5) {
+        let glow = 0.5 + 0.5 * sin(2.7 * t + in.color.b * 31.0);
+        return vec4<f32>(vec3<f32>(1.0, 0.87, 0.28) * (0.24 + 6.2 * glow * glow), 1.0);
     }
 
     // HDR Emissive flickering torch flames (feeds Bloom pass).
@@ -866,7 +876,7 @@ fn fs_foliage(in: FoliageOut) -> @location(0) vec4<f32> {
     let cam_pos = u.cam_pos_time.xyz;
     let t = u.cam_pos_time.w * u.cam_forward.w;
     let view_dir = normalize(cam_pos - in.world_pos);
-    let moon_dir = normalize(vec3<f32>(-0.42, 0.38, -0.82));
+    let moon_dir = normalize(vec3<f32>(-0.19, 0.29, -0.94));
     let torch_color = vec3<f32>(1.0, 0.55, 0.18);
     let house_color = vec3<f32>(1.0, 0.78, 0.42);
 
@@ -971,11 +981,11 @@ fn fs_water(in: WaterOut) -> @location(0) vec4<f32> {
     let planar_refl = textureSampleLevel(refl_tex, linear_samp, dist_uv, 0.0).rgb;
 
     let shadow = sample_soft_shadow(u.light_view_proj, in.world_pos, shadow_tex, shadow_samp);
-    let deep_col = vec3<f32>(0.009, 0.025, 0.032);
+    let deep_col = vec3<f32>(0.012, 0.084, 0.085);
     var col = mix(deep_col, planar_refl * 0.92, clamp(fresnel * 1.18 + 0.16, 0.0, 0.96));
 
     // Crisp moonlight sparkle across displaced capillary ripples.
-    let moon_dir = normalize(vec3<f32>(-0.42, 0.38, -0.82));
+    let moon_dir = normalize(vec3<f32>(-0.19, 0.29, -0.94));
     let mh = normalize(moon_dir + view_dir);
     let moon_spec = pow(max(dot(n, mh), 0.0), 120.0) * shadow;
     col = col + vec3<f32>(0.90, 0.96, 1.15) * (moon_spec * 1.65);
@@ -1097,11 +1107,11 @@ fn fs_composite(in: PostOut) -> @location(0) vec4<f32> {
     var mapped = aces_tonemap(combined);
 
     let vig_d = length((in.uv - vec2<f32>(0.5)) * vec2<f32>(1.12, 1.04));
-    let vig = smoothstep(1.12, 0.35, vig_d);
+    let vig = 1.0 - smoothstep(0.35, 1.12, vig_d);
     mapped = mapped * mix(0.76, 1.0, vig);
 
-    // Smooth fade to Ochre-Tinted Stone (#D6CFC2) over 4.0s -> 5.0s, zero text or branding.
-    let ochre_stone = vec3<f32>(0.839, 0.812, 0.761);
+    // Smooth fade to warm paper (#FAF8F0) over 4.0s -> 5.0s, zero text or branding.
+    let ochre_stone = vec3<f32>(0.9804, 0.9725, 0.9412);
     let dissolve = clamp(u.params.x, 0.0, 1.0);
     return vec4<f32>(mix(mapped, ochre_stone, dissolve), 1.0);
 }

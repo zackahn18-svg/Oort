@@ -140,11 +140,11 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::WindowTitle) => "Oort — La privacidad es natural.",
         (Language::Zh, TextKey::WindowTitle) => "Oort — 隐私是自然的。",
 
-        (Language::En, TextKey::DeliverySaved) => "Saved in Vault",
+        (Language::En, TextKey::DeliverySaved) => "Saved here",
         (Language::Es, TextKey::DeliverySaved) => "Guardado en la bóveda",
         (Language::Zh, TextKey::DeliverySaved) => "已保存至保险库",
 
-        (Language::En, TextKey::DeliveryWaiting) => "Waiting for Peer",
+        (Language::En, TextKey::DeliveryWaiting) => "Waiting for your friend",
         (Language::Es, TextKey::DeliveryWaiting) => "Esperando al par",
         (Language::Zh, TextKey::DeliveryWaiting) => "等待对方上线",
 
@@ -156,7 +156,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::NavChat) => "Chats",
         (Language::Zh, TextKey::NavChat) => "对话",
 
-        (Language::En, TextKey::NavPantheon) => "Pantheon",
+        (Language::En, TextKey::NavPantheon) => "Our values",
         (Language::Es, TextKey::NavPantheon) => "Panteón",
         (Language::Zh, TextKey::NavPantheon) => "四柱殿",
 
@@ -164,7 +164,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::NavSettings) => "Ajustes",
         (Language::Zh, TextKey::NavSettings) => "设置",
 
-        (Language::En, TextKey::ContactsHeading) => "Peers",
+        (Language::En, TextKey::ContactsHeading) => "Friends",
         (Language::Es, TextKey::ContactsHeading) => "Pares",
         (Language::Zh, TextKey::ContactsHeading) => "联系人",
 
@@ -172,7 +172,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::VerifiedBadge) => "Verificado",
         (Language::Zh, TextKey::VerifiedBadge) => "已验证",
 
-        (Language::En, TextKey::MessagePlaceholder) => "Write a private message...",
+        (Language::En, TextKey::MessagePlaceholder) => "Say something…",
         (Language::Es, TextKey::MessagePlaceholder) => "Escribe un mensaje privado...",
         (Language::Zh, TextKey::MessagePlaceholder) => "输入私密消息...",
 
@@ -354,11 +354,11 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::SafetyNumberLabel) => "Número de seguridad (60 dígitos)",
         (Language::Zh, TextKey::SafetyNumberLabel) => "安全号码（60 位数字）",
 
-        (Language::En, TextKey::VaultCreateTitle) => "Create Local Vault",
+        (Language::En, TextKey::VaultCreateTitle) => "Make yourself at home",
         (Language::Es, TextKey::VaultCreateTitle) => "Crear bóveda local",
         (Language::Zh, TextKey::VaultCreateTitle) => "创建本地保险库",
 
-        (Language::En, TextKey::VaultUnlockTitle) => "Unlock Local Vault",
+        (Language::En, TextKey::VaultUnlockTitle) => "Welcome back",
         (Language::Es, TextKey::VaultUnlockTitle) => "Desbloquear bóveda local",
         (Language::Zh, TextKey::VaultUnlockTitle) => "解锁本地保险库",
 
@@ -366,27 +366,27 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::PassphraseLabel) => "Frase de contraseña",
         (Language::Zh, TextKey::PassphraseLabel) => "口令",
 
-        (Language::En, TextKey::ConfirmPassphraseLabel) => "Confirm passphrase",
+        (Language::En, TextKey::ConfirmPassphraseLabel) => "Type it once more",
         (Language::Es, TextKey::ConfirmPassphraseLabel) => "Confirmar frase de contraseña",
         (Language::Zh, TextKey::ConfirmPassphraseLabel) => "确认口令",
 
-        (Language::En, TextKey::EnableTotpLabel) => "Require 6-digit two-step code",
+        (Language::En, TextKey::EnableTotpLabel) => "Add a six-digit code for extra protection",
         (Language::Es, TextKey::EnableTotpLabel) => "Requerir código de 6 dígitos",
         (Language::Zh, TextKey::EnableTotpLabel) => "启用 6 位动态验证码",
 
-        (Language::En, TextKey::TotpCodeLabel) => "6-digit code (if enabled)",
+        (Language::En, TextKey::TotpCodeLabel) => "Two-step code, if you use one",
         (Language::Es, TextKey::TotpCodeLabel) => "Código de 6 dígitos (si está activo)",
         (Language::Zh, TextKey::TotpCodeLabel) => "6 位验证码（如已启用）",
 
-        (Language::En, TextKey::CreateVaultButton) => "Create Vault",
+        (Language::En, TextKey::CreateVaultButton) => "Let’s get started",
         (Language::Es, TextKey::CreateVaultButton) => "Crear bóveda",
         (Language::Zh, TextKey::CreateVaultButton) => "创建保险库",
 
-        (Language::En, TextKey::UnlockVaultButton) => "Unlock",
+        (Language::En, TextKey::UnlockVaultButton) => "Open my chats",
         (Language::Es, TextKey::UnlockVaultButton) => "Desbloquear",
         (Language::Zh, TextKey::UnlockVaultButton) => "解锁",
 
-        (Language::En, TextKey::LockVaultButton) => "Lock Vault",
+        (Language::En, TextKey::LockVaultButton) => "Lock Oort",
         (Language::Es, TextKey::LockVaultButton) => "Bloquear bóveda",
         (Language::Zh, TextKey::LockVaultButton) => "锁定保险库",
 
@@ -408,11 +408,11 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::TotpBackupConfirmButton) => "Guardé este secreto sin conexión",
         (Language::Zh, TextKey::TotpBackupConfirmButton) => "我已离线保存此密钥",
 
-        (Language::En, TextKey::AddPeerButton) => "Add Peer",
+        (Language::En, TextKey::AddPeerButton) => "+ Add friend",
         (Language::Es, TextKey::AddPeerButton) => "Añadir par",
         (Language::Zh, TextKey::AddPeerButton) => "添加联系人",
 
-        (Language::En, TextKey::AddPeerHeading) => "Add peer from invite",
+        (Language::En, TextKey::AddPeerHeading) => "Paste a friend’s invitation",
         (Language::Es, TextKey::AddPeerHeading) => "Añadir par desde invitación",
         (Language::Zh, TextKey::AddPeerHeading) => "通过邀请链接添加联系人",
 
@@ -424,15 +424,15 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::NicknamePlaceholder) => "Apodo (opcional)",
         (Language::Zh, TextKey::NicknamePlaceholder) => "昵称（可选）",
 
-        (Language::En, TextKey::AddPeerConfirmButton) => "Save Peer",
+        (Language::En, TextKey::AddPeerConfirmButton) => "Add friend",
         (Language::Es, TextKey::AddPeerConfirmButton) => "Guardar par",
         (Language::Zh, TextKey::AddPeerConfirmButton) => "保存联系人",
 
-        (Language::En, TextKey::MyInviteButton) => "My Invite",
+        (Language::En, TextKey::MyInviteButton) => "Invite a friend",
         (Language::Es, TextKey::MyInviteButton) => "Mi invitación",
         (Language::Zh, TextKey::MyInviteButton) => "我的邀请",
 
-        (Language::En, TextKey::MyInviteHeading) => "Create signed invite",
+        (Language::En, TextKey::MyInviteHeading) => "Your invitation • Share only with friends",
         (Language::Es, TextKey::MyInviteHeading) => "Crear invitación firmada",
         (Language::Zh, TextKey::MyInviteHeading) => "生成签名邀请链接",
 
@@ -440,7 +440,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::LocalDestinationPlaceholder) => "tudireccion.b32.i2p",
         (Language::Zh, TextKey::LocalDestinationPlaceholder) => "youraddress.b32.i2p",
 
-        (Language::En, TextKey::GenerateInviteButton) => "Generate Invite",
+        (Language::En, TextKey::GenerateInviteButton) => "Create link",
         (Language::Es, TextKey::GenerateInviteButton) => "Generar invitación",
         (Language::Zh, TextKey::GenerateInviteButton) => "生成邀请",
 
@@ -457,7 +457,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Zh, TextKey::MarkUnverifiedButton) => "取消验证",
 
         (Language::En, TextKey::EmptyPeersHint) => {
-            "No peers saved yet. Use Add Peer to paste an invite link."
+            "Your friends will appear here."
         }
         (Language::Es, TextKey::EmptyPeersHint) => {
             "Aún no hay pares. Usa Añadir par para pegar una invitación."
@@ -465,7 +465,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Zh, TextKey::EmptyPeersHint) => "暂无联系人。点击“添加联系人”粘贴邀请链接。",
 
         (Language::En, TextKey::EmptyChatHint) => {
-            "Select or add a peer to start a private conversation."
+            "Share your link or paste a friend’s to start chatting."
         }
         (Language::Es, TextKey::EmptyChatHint) => {
             "Selecciona o añade un par para iniciar un chat privado."
@@ -476,7 +476,7 @@ pub const fn text(lang: Language, key: TextKey) -> &'static str {
         (Language::Es, TextKey::TunnelReadyPrefix) => "Mi dirección",
         (Language::Zh, TextKey::TunnelReadyPrefix) => "我的地址",
 
-        (Language::En, TextKey::TunnelWaitingStatus) => "Waiting for local i2pd...",
+        (Language::En, TextKey::TunnelWaitingStatus) => "Connecting… Is i2pd running?",
         (Language::Es, TextKey::TunnelWaitingStatus) => "Esperando a i2pd local...",
         (Language::Zh, TextKey::TunnelWaitingStatus) => "等待本地 i2pd...",
     }

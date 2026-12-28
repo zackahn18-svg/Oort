@@ -15,6 +15,20 @@ permissions:
   contents: read
 
 jobs:
+  desktop-tests:
+    name: Desktop editing and messaging
+    runs-on: macos-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check UI, intro and direct message persistence
+        run: |
+          cargo test --bin oort -- ui::tests:: ipc::links::tests:: intro::tests:: send_direct_message_persists named_profiles_create create_vault_refuses
+      - name: Check delivery acknowledgments with a local test router
+        timeout-minutes: 2
+        run: cargo test --bin oort -- samv3_session_outbound_explicit_ack_and_bus4_routing
+
   macos:
     name: macOS (DMG)
     runs-on: macos-latest
@@ -29,6 +43,7 @@ jobs:
       - name: Package Oort.app and Oort.dmg
         run: |
           mkdir -p dist/dmgroot/Oort.app/Contents/MacOS
+          xcrun swiftc -O -target "$(uname -m)-apple-macosx12.0" mac/links.swift -o dist/dmgroot/Oort.app/Contents/MacOS/links
           cp target/release/oort dist/dmgroot/Oort.app/Contents/MacOS/oort
           chmod +x dist/dmgroot/Oort.app/Contents/MacOS/oort
           cat <<'EOF' > dist/dmgroot/Oort.app/Contents/Info.plist
@@ -43,11 +58,17 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>org.oort.messenger</string>
             <key>CFBundleVersion</key>
-            <string>0.1.0</string>
+            <string>0.3.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.1.0</string>
+            <string>0.3.0</string>
             <key>CFBundleExecutable</key>
-            <string>oort</string>
+            <string>links</string>
+            <key>CFBundleURLTypes</key>
+            <array><dict>
+              <key>CFBundleURLName</key><string>org.oort.messenger.invitation</string>
+              <key>CFBundleTypeRole</key><string>Viewer</string>
+              <key>CFBundleURLSchemes</key><array><string>oort</string></array>
+            </dict></array>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
             <key>LSMinimumSystemVersion</key>
@@ -57,14 +78,28 @@ jobs:
           </dict>
           </plist>
           EOF
+          plutil -lint dist/dmgroot/Oort.app/Contents/Info.plist
+          codesign --force --sign - dist/dmgroot/Oort.app
+          codesign --verify --deep --strict dist/dmgroot/Oort.app
+          python3 - <<'PY'
+          import pathlib, plistlib
+          root = pathlib.Path("dist/dmgroot/Oort.app/Contents")
+          info = plistlib.loads((root / "Info.plist").read_bytes())
+          assert info["CFBundleExecutable"] == "links"
+          assert "oort" in info["CFBundleURLTypes"][0]["CFBundleURLSchemes"]
+          binary = (root / "MacOS/oort").read_bytes()
+          for label in ["Oort 0.3", "Set up invitations", "Queued offline", "No new requests", "Copy invite link", "Paste an invitation", "Confirm connection"]:
+              assert label.encode() in binary, label
+          assert b"Copy for older Oort" not in binary
+          PY
           ln -s /Applications dist/dmgroot/Applications
-          hdiutil create -volname "Oort" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort.dmg
+          hdiutil create -volname "Oort 0.3 Friends" -srcfolder dist/dmgroot -ov -format UDZO dist/Oort-0.3-Friends.dmg
 
       - name: Upload macOS artifact
         uses: actions/upload-artifact@v7
         with:
-          name: macos
-          path: dist/Oort.dmg
+          name: macos-friends-0.3
+          path: dist/Oort-0.3-Friends.dmg
 
   fedora:
     name: Fedora (RPM)

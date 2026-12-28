@@ -47,6 +47,9 @@ impl Default for Config {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
+    /// Only set when the owner opts into showing a name before unlock.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub display_name: String,
     /// Continuous animation intensity from 0 (frozen/low-power) to 100 (full motion).
     pub animation_intensity: u8,
 }
@@ -54,6 +57,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
+            display_name: String::new(),
             animation_intensity: DEFAULT_ANIMATION_INTENSITY,
         }
     }

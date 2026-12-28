@@ -1,5 +1,8 @@
 #![allow(dead_code)]
 
+#[path = "links.rs"]
+pub mod links;
+
 use crate::bus::{Bus2Message, Bus3Message, Bus4Message, Bus5Message};
 use crate::config::{Config, TransportConfig};
 use crate::db::{
@@ -270,7 +273,10 @@ pub struct DecryptedMessage {
 /// `Vault` never returns raw secret keys and never signs arbitrary caller-supplied bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultRequest {
+    Links(links::Action),
     Status,
+    /// Empty username selects the original, unnumbered vault for login only.
+    SelectProfile { username: String, signup: bool },
     CreateVault {
         passphrase: Vec<u8>,
         keyfile: Option<Vec<u8>>,
@@ -376,6 +382,7 @@ impl VaultRequest {
         matches!(
             self,
             Self::Status
+                | Self::Links(links::Action::Session(_) | links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
                 | Self::StoreInboundCiphertext { .. }
                 | Self::ListMessageDigests { .. }
                 | Self::UpdateDeliveryStatus { .. }
@@ -391,13 +398,20 @@ impl VaultRequest {
         matches!(
             self,
             Self::GetTransportDestination | Self::StoreTransportDestination { .. }
+                | Self::Links(links::Action::Session(_) | links::Action::Receive(..) | links::Action::Next | links::Action::Delivered(..))
         )
     }
 
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut w = BinWriter::new();
         match self {
+            Self::Links(action) => { w.u8(25); action.encode(&mut w)?; }
             Self::Status => w.u8(1),
+            Self::SelectProfile { username, signup } => {
+                w.u8(24);
+                w.str(username, 128)?;
+                w.bool(*signup);
+            }
             Self::CreateVault {
                 passphrase,
                 keyfile,
@@ -615,7 +629,12 @@ impl VaultRequest {
         let mut r = BinReader::new(bytes);
         let tag = r.u8()?;
         let req = match tag {
+            25 => Self::Links(links::Action::decode(&mut r)?),
             1 => Self::Status,
+            24 => Self::SelectProfile {
+                username: r.str(128)?,
+                signup: r.bool()?,
+            },
             2 => Self::CreateVault {
                 passphrase: r.bytes(MAX_PASS_BYTES)?,
                 keyfile: r.opt_bytes(MAX_KEYFILE_BYTES)?,
@@ -765,6 +784,8 @@ impl VaultRequest {
 /// Responses emitted by the isolated `Vault` process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultResponse {
+    LinkPacket { destination: String, packet: Vec<u8> },
+    LinkStatus { connected: bool, requests: Vec<String>, waiting: Vec<[u8;32]> },
     Ok,
     Status {
         has_vault: bool,
@@ -812,6 +833,19 @@ impl VaultResponse {
     pub fn encode(&self) -> io::Result<Vec<u8>> {
         let mut w = BinWriter::new();
         match self {
+            Self::LinkPacket { destination, packet } => {
+                w.u8(17);
+                w.str(destination, 1024)?;
+                w.bytes(packet, 8192)?;
+            }
+            Self::LinkStatus { connected, requests, waiting } => {
+                w.u8(18);
+                w.bool(*connected);
+                if requests.len() > 12 { return Err(invalid_data("too many requests")); }
+                w.u8(requests.len() as u8);
+                for uri in requests { w.str(uri,4096)?; }
+                w.keys32(waiting, 32)?;
+            }
             Self::Ok => w.u8(1),
             Self::Status {
                 has_vault,
@@ -962,6 +996,15 @@ impl VaultResponse {
         let mut r = BinReader::new(bytes);
         let tag = r.u8()?;
         let resp = match tag {
+            17 => Self::LinkPacket { destination: r.str(1024)?, packet: r.bytes(8192)? },
+            18 => {
+                let connected = r.bool()?;
+                let count = r.u8()?;
+                if count > 12 { return Err(invalid_data("too many requests")); }
+                let mut requests = Vec::new();
+                for _ in 0..count { requests.push(r.str(4096)?); }
+                Self::LinkStatus { connected, requests, waiting: r.keys32(32)? }
+            },
             1 => Self::Ok,
             2 => Self::Status {
                 has_vault: r.bool()?,
@@ -1090,6 +1133,7 @@ impl VaultResponse {
 /// `Launcher` never relays messages between `Screen`, `Network`, and `Vault`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlMessage {
+    OpenInvite(String),
     ShowTamperPrompt { reason: String, keys_wiped: bool },
     OwnerDecision(TamperDecision),
     IntegrityAlert { detail: String },
@@ -1117,6 +1161,7 @@ impl ControlMessage {
                 w.u8(3);
                 w.str(detail, 2_048)?;
             }
+            Self::OpenInvite(uri) => { w.u8(6); w.str(uri, 4096)?; }
             Self::ScreenClosing => w.u8(4),
             Self::Shutdown => w.u8(5),
         }
@@ -1139,6 +1184,7 @@ impl ControlMessage {
             3 => Self::IntegrityAlert {
                 detail: r.str(2_048)?,
             },
+            6 => Self::OpenInvite(r.str(4096)?),
             4 => Self::ScreenClosing,
             5 => Self::Shutdown,
             _ => return Err(invalid_data("unknown control message tag")),
@@ -1151,6 +1197,9 @@ impl ControlMessage {
 /// Isolated Bus 1 + Bus 2 service executed inside the `Vault` child process.
 /// Enforces caller-scoped allowlists and never exposes secret keys or arbitrary signing.
 pub struct VaultService {
+    root: Option<PathBuf>,
+    last_live_session: Option<Instant>,
+    session_started: bool,
     enclave: VaultEnclave,
     store: Option<LocalStore>,
     header_path: Option<PathBuf>,
@@ -1165,11 +1214,65 @@ impl VaultService {
     ) -> Self {
         let header = header_path.as_deref().and_then(load_vault_header);
         Self {
+            root: header_path.as_ref().and_then(|p| p.parent()).map(Path::to_owned),
+            last_live_session: None,
+            session_started: false,
             enclave: VaultEnclave::new(tarpit),
             store,
             header_path,
             header,
         }
+    }
+
+    // Resolve names only inside Vault. Never accept paths from Screen. Once keys have
+    // been used, the network process belongs to this identity until the app exits.
+    fn select_profile(&mut self, username: &str, signup: bool) -> Result<(), String> {
+        if self.session_started || self.enclave.is_unlocked() {
+            return Err("Reopen Oort to use a different account.".into());
+        }
+        let root = self.root.as_ref().ok_or("Oort can't find your local storage folder.")?;
+        let name = username.trim();
+        if name.chars().count() > 32 || name.chars().any(char::is_control) {
+            return Err("Choose a username of up to 32 characters.".into());
+        }
+        let dir = if name.is_empty() {
+            if signup {
+                return Err("Choose a username first.".into());
+            }
+            root.clone()
+        } else {
+            let key = blake3::hash(name.to_lowercase().as_bytes()).to_hex();
+            root.join(format!("profile-{key}"))
+        };
+        if dir.is_symlink() {
+            return Err("Oort needs a local profile folder.".into());
+        }
+        let path = dir.join(VAULT_HEADER_FILENAME);
+        let database = dir.join("oort.sqlite");
+        if path.is_symlink() || database.is_symlink() {
+            return Err("Oort can't open linked profile files.".into());
+        }
+        if signup && path.exists() {
+            return Err("That username is already on this device. Log in or choose another.".into());
+        }
+        if !signup && !path.exists() {
+            return Err(if name.is_empty() {
+                "No original account found. Enter your username or choose Sign up."
+            } else {
+                "No account with that username on this device. Check the name or choose Sign up."
+            }.into());
+        }
+        let header = if signup {
+            None
+        } else {
+            Some(load_vault_header(&path).ok_or("Oort couldn't read this account. Your files are unchanged.")?)
+        };
+        let store = LocalStore::open_at(&database)
+            .map_err(|e| format!("Couldn't open local chat storage: {e}"))?;
+        self.store = Some(store);
+        self.header_path = Some(path);
+        self.header = header;
+        Ok(())
     }
 
     fn persist_ratchet(&self, peer_id: &str) -> Result<(), String> {
@@ -1245,9 +1348,24 @@ impl VaultService {
         }
 
         match req {
+            VaultRequest::Links(action) => (self.link_action(action).unwrap_or_else(VaultResponse::Error), true),
+            VaultRequest::SelectProfile { username, signup } => {
+                let response = match self.select_profile(&username, signup) {
+                    Ok(()) => VaultResponse::Ok,
+                    Err(message) => VaultResponse::Error(message),
+                };
+                (response, true)
+            }
             VaultRequest::Status => {
                 let has_vault =
                     self.header.is_some() || self.header_path.as_ref().is_some_and(|p| p.exists());
+                let has_vault = has_vault || (caller == VaultCaller::Screen &&
+                    self.root.as_ref().is_some_and(|root| {
+                        fs::read_dir(root).is_ok_and(|entries| entries.flatten().any(|entry| {
+                            entry.file_name().to_string_lossy().starts_with("profile-")
+                                && entry.path().join(VAULT_HEADER_FILENAME).is_file()
+                        }))
+                    }));
                 let unlocked = self.enclave.is_unlocked();
                 let signing_public = self.enclave.signing_public_key().ok();
                 let x25519_public = self.enclave.x25519_public_key().ok();
@@ -1306,6 +1424,7 @@ impl VaultService {
                                 true,
                             );
                         }
+                        self.session_started = true;
                         self.header = Some(header);
                         let totp_setup_secret = totp_secret.as_ref().map(|s| *s.as_array());
                         drop(totp_secret);
@@ -1360,6 +1479,7 @@ impl VaultService {
                 }
                 match res {
                     Ok(()) => {
+                        self.session_started = true;
                         if let Some(store) = self.store.as_ref()
                             && let Ok(ratchets) = store.list_ratchets()
                         {
@@ -3148,6 +3268,18 @@ pub fn run_launcher() -> io::Result<()> {
     forward_bus5_prompts(&mut bus5_rx, &mut l2s_w);
     let mut last_audit = Instant::now();
 
+    let (invite_tx, mut invite_rx) = mpsc::channel::<String>(4);
+    if env::args().any(|arg| arg == "--desktop-links") {
+        thread::Builder::new().name("oortlinks".into()).spawn(move || {
+            let mut input = io::stdin().lock();
+            while let Ok(Some(bytes)) = read_frame(&mut input) {
+                if bytes.len() <= 4096 && let Ok(uri) = String::from_utf8(bytes) {
+                    let _ = invite_tx.try_send(uri);
+                }
+            }
+        })?;
+    }
+
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(16);
     thread::Builder::new()
         .name("oortctrl".to_owned())
@@ -3179,8 +3311,13 @@ pub fn run_launcher() -> io::Result<()> {
                     guard_children.shutdown_all();
                     return Ok(());
                 }
-                ControlMessage::ShowTamperPrompt { .. } => {}
+                ControlMessage::ShowTamperPrompt { .. } | ControlMessage::OpenInvite(_) => {}
             }
+        }
+
+        if !guard.is_lockout_active() && let Ok(uri) = invite_rx.try_recv() {
+            let frame = ControlMessage::OpenInvite(uri).encode()?;
+            write_frame(&mut l2s_w, &frame)?;
         }
 
         if !guard.is_lockout_active() && last_audit.elapsed() >= Duration::from_secs(2) {
@@ -3395,6 +3532,7 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
             };
 
         let mut local_signing_pk: Option<[u8; 32]> = None;
+        let mut link_acks = HashSet::new();
         let mut seen_outbox: HashSet<([u8; 32], String)> = HashSet::new();
         let mut last_session_attempt: Option<Instant> = None;
         let mut logged_sam_waiting = false;
@@ -3407,7 +3545,9 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
         loop {
             tokio::select! {
                 Some(bus4_msg) = bus4_rx.recv() => {
-                    let _ = sync.handle_bus_message(bus4_msg).await;
+                    if !links::handle_transport(&bus4_msg, &vault_tx, &bus3_tx, &mut link_acks).await {
+                        let _ = sync.handle_bus_message(bus4_msg).await;
+                    }
                 }
                 Some(bus2_msg) = bus2_rx.recv() => {
                     let req = match bus2_msg {
@@ -3465,7 +3605,9 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
                         continue;
                     }
 
-                    if !session_active.load(Ordering::SeqCst)
+                    let active = session_active.load(Ordering::SeqCst);
+                    let _ = vault_call(&vault_tx, VaultRequest::Links(links::Action::Session(active))).await;
+                    if !active
                         && last_session_attempt
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
                     {
@@ -3540,6 +3682,9 @@ fn run_network_loop<R: Read + Send + 'static, W: Write + Send + 'static>(
                         }
                     }
 
+                    if session_active.load(Ordering::SeqCst) {
+                        links::send_due(&vault_tx, &bus3_tx, &mut link_acks).await;
+                    }
                     if let Some(local_pk) = local_signing_pk {
                         match vault_call(&vault_tx, VaultRequest::GetAuthorizedPeers).await {
                             Ok(VaultResponse::AuthorizedPeers(peers)) => {
@@ -3596,9 +3741,20 @@ pub struct ScreenBridge {
     vault_pipe: Mutex<ScreenVaultPipe>,
     launcher_tx: Option<Mutex<File>>,
     control_rx: mpsc::Receiver<Bus5Message>,
+    invites: mpsc::Receiver<String>,
 }
 
 impl ScreenBridge {
+    #[cfg(test)]
+    pub(crate) fn disconnected_for_ui_test() -> Self {
+        Self {
+            vault_pipe: Mutex::new(ScreenVaultPipe::Qubes(None)),
+            launcher_tx: None,
+            control_rx: mpsc::channel(1).1,
+            invites: mpsc::channel(1).1,
+        }
+    }
+
     /// Recovers the `Vault` (`stdin`/`stdout`) and `Launcher` (FD 3/4 or Windows handles) pipes,
     /// applies the `Screen` OS sandbox, and starts a non-blocking control reader thread.
     pub fn init(args: &RoleArgs) -> io::Result<Self> {
@@ -3607,11 +3763,16 @@ impl ScreenBridge {
         apply_role_sandbox(ProcessRole::Screen, vault_dir.as_deref())?;
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
+        let (invite_tx, invites) = mpsc::channel(4);
         let mut reader = launcher_rx_file;
         thread::Builder::new()
             .name("oortscreenctrl".to_owned())
             .spawn(move || {
                 while let Ok(Some(raw)) = read_frame(&mut reader) {
+                    if let Ok(ControlMessage::OpenInvite(uri)) = ControlMessage::decode(&raw) {
+                        let _ = invite_tx.try_send(uri);
+                        continue;
+                    }
                     if let Ok(ControlMessage::ShowTamperPrompt { reason, keys_wiped }) =
                         ControlMessage::decode(&raw)
                     {
@@ -3632,6 +3793,7 @@ impl ScreenBridge {
             }),
             launcher_tx: Some(Mutex::new(launcher_tx_file)),
             control_rx: ctrl_rx,
+            invites,
         })
     }
 
@@ -3671,7 +3833,12 @@ impl ScreenBridge {
             vault_pipe: Mutex::new(pipe),
             launcher_tx: None,
             control_rx: bus5_rx,
+            invites: mpsc::channel(1).1,
         })
+    }
+
+    pub fn next_invite(&mut self) -> Option<String> {
+        self.invites.try_recv().ok()
     }
 
     pub fn try_recv_control(&mut self) -> Option<Bus5Message> {
@@ -4202,6 +4369,55 @@ mod tests {
             VaultRequest::decode(&req.encode().expect("enc")).expect("dec"),
             req
         );
+    }
+
+    #[test]
+    fn named_profiles_create_reopen_and_preserve_original() {
+        let dir = env::temp_dir().join(format!("oortprofiles{}{}", std::process::id(), unix_now_secs()));
+        let path = dir.join(VAULT_HEADER_FILENAME);
+        let open = || VaultService::new(test_tarpit(), None, Some(path.clone()));
+        let select = |name: &str, signup| VaultRequest::SelectProfile {
+            username: name.into(), signup,
+        };
+        let screen = |svc: &mut VaultService, request: VaultRequest| {
+            let bytes = request.encode().unwrap();
+            svc.handle_request(VaultCaller::Screen, VaultRequest::decode(&bytes).unwrap()).0
+        };
+        let create = || VaultRequest::CreateVault {
+            passphrase: b"my test phrase".to_vec(), keyfile: None, enable_totp: false,
+        };
+        let login = |pw: &[u8]| VaultRequest::UnlockVault {
+            passphrase: pw.to_vec(), keyfile: None, totp_code: None, unix_secs: unix_now_secs(),
+        };
+        let identity = |r| match r {
+            VaultResponse::VaultIdentity { signing_public, .. } => signing_public,
+            other => panic!("expected login success, got {other:?}"),
+        };
+        let original = identity(screen(&mut open(), create()));
+        let saved = fs::read(&path).unwrap();
+        let mut first = open();
+        assert!(matches!(first.handle_request(VaultCaller::Network, select("Fern", true)).0,
+            VaultResponse::Error(_)));
+        assert_eq!(screen(&mut first, select("Fern", true)), VaultResponse::Ok);
+        let fern = identity(screen(&mut first, create()));
+        assert_ne!(fern, original);
+        assert_eq!(screen(&mut first, VaultRequest::LockVault), VaultResponse::Ok);
+        assert!(matches!(screen(&mut first, select("Other", true)), VaultResponse::Error(_)));
+        assert_eq!(identity(screen(&mut first, login(b"my test phrase"))), fern);
+        drop(first);
+        let mut second = open();
+        assert!(matches!(screen(&mut second, select(" fern ", true)), VaultResponse::Error(_)));
+        assert!(matches!(screen(&mut second, select("missing", false)), VaultResponse::Error(_)));
+        assert_eq!(screen(&mut second, select("FERN", false)), VaultResponse::Ok);
+        assert!(matches!(screen(&mut second, login(b"wrong")), VaultResponse::Error(_)));
+        assert_eq!(identity(screen(&mut second, login(b"my test phrase"))), fern);
+        drop(second);
+        let mut legacy = open();
+        assert_eq!(screen(&mut legacy, select("", false)), VaultResponse::Ok);
+        assert_eq!(identity(screen(&mut legacy, login(b"my test phrase"))), original);
+        drop(legacy);
+        assert_eq!(fs::read(&path).unwrap(), saved);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

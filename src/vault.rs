@@ -2797,7 +2797,7 @@ mod tests {
 
     #[test]
     fn transport_destination_round_trips_and_rejects_wrong_b32_aad() {
-        let mut vault = VaultEnclave::new(test_tarpit());
+        let mut vault = VaultEnclave::new(TarpitPolicy::for_testing());
         let (_hdr, _) = vault.create(b"dest-pw", None, false).expect("create");
         let b32 = "abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst.b32.i2p";
         let sam_key = b"MockSamPrivateDestinationBase64~-==";
