@@ -600,7 +600,7 @@ impl ChatUi {
             && self.can_open_link() {
             let files = ui.input(|i| i.raw.dropped_files.clone());
             if !files.is_empty() {
-                if files.len() == 1 && let Some(path) = files[0].path.as_ref() {
+                if files.len() == 1 && let Some(path) = files[0].path().as_ref() {
                     self.read_invitation(path);
                 } else { self.link_notice = Some("Drop one .oort invitation at a time.".into()); }
             }

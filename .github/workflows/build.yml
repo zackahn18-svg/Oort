@@ -206,7 +206,9 @@ jobs:
       - name: Build per-user Windows installer with .oort association
         shell: pwsh
         run: |
-          iscc desktop/oort.iss
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (!(Test-Path $compiler)) { $compiler = (Get-Command iscc -ErrorAction Stop).Source }
+          & $compiler desktop/oort.iss
           if (!(Test-Path dist/Oort-Setup.exe)) { throw 'Missing Oort installer' }
 
       - name: Upload Windows artifact
