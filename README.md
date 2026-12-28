@@ -1,18 +1,10 @@
 <div align="center">
-  <img src="https://wikimedia.org" width="0" height="0" alt="" />
-  <img src="https://wikimedia.org" alt="Oort Cloud" width="160" />
+  <img src="logo.svg" alt="Oort Logo" width="140" />
 
   <h1>Oort</h1>
   <p><strong>Zero-trust, peer-to-peer encrypted messaging over decentralized overlay networks.</strong></p>
-
-  <p>
-    <a href="LICENSE"><img src="https://shields.io" alt="MIT License" /></a>
-    <a href="SPEC.md"><img src="https://shields.io" alt="Protocol Specification" /></a>
-    <a href="THREATMODEL.md"><img src="https://shields.io" alt="Threat Model" /></a>
-  </p>
 </div>
 
----
 
 ## Overview
 
